@@ -1,0 +1,3 @@
+data/
+*.backup.json
+grocery-backup-*.json
