@@ -1,19 +1,30 @@
 /* Grocery List app. Plain JavaScript, no build step.
-   All data is stored on this device (localStorage). Use History > Backup to move it. */
+   All data is stored on this device (localStorage). Use History > Backup to move it.
+
+   Data model (version 2)
+   - An ITEM is the thing you use up (Eggs), measured in one unit (dozen).
+   - Each item has PRODUCTS: the exact thing you bought at a store, with its barcode and
+     how many units one pack holds (Sam's case = 15 dozen, Walmart flat = 2.5 dozen).
+   - Usage is learned per item across all stores, so buying eggs anywhere resets the eggs clock,
+     and how much you bought decides when you'll run out. */
 'use strict';
 
-const STORE_KEY = 'grocery.v1';
+const STORE_KEY = 'grocery.v2';
+const OLD_STORE_KEY = 'grocery.v1'; // left untouched as a safety copy after upgrading
 const STORES = {
-  walmart: { name: 'Walmart', short: 'Walmart', search: q => `https://www.walmart.com/search?q=${encodeURIComponent(q)}` },
-  sams: { name: "Sam's Club", short: "Sam's", search: q => `https://www.samsclub.com/s/${encodeURIComponent(q)}` },
-  aldi: { name: 'Aldi (Instacart)', short: 'Aldi', search: q => `https://www.instacart.com/store/aldi/s?k=${encodeURIComponent(q)}` },
+  walmart: { name: 'Walmart', short: 'Walmart' },
+  sams: { name: "Sam's Club", short: "Sam's" },
+  aldi: { name: 'Aldi (Instacart)', short: 'Aldi' },
 };
 const STORE_IDS = Object.keys(STORES);
-const DUE_WINDOW_DAYS = 2; // items due within this many days are suggested
+const UNITS = ['pack', 'dozen', 'count', 'lb', 'oz', 'gal', 'roll'];
+const DUE_WINDOW_DAYS = 7;   // recommend items that run out within this many days
+const SOON_DAYS = 14;        // "coming up" list
+const MIN_COVER_DAYS = 7;    // never recommend less than a week's worth
 
 let state = null;
 let screen = 'shop';
-let ui = { itemSearch: '', itemStore: 'all', itemSort: 'often', scanMode: 'auto' };
+let ui = { itemSearch: '', itemStore: 'all', itemSort: 'often' };
 let scanStream = null;
 let scanTimer = null;
 
@@ -28,6 +39,13 @@ const uid = () => Math.random().toString(36).slice(2, 10);
 const normUpc = s => (s || '').replace(/\D/g, '').replace(/^0+/, '');
 const fmtDate = s => s ? new Date(s + 'T12:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '';
 const storeTag = id => `<span class="store-tag store-${id}">${esc(STORES[id]?.short || id)}</span>`;
+const round1 = n => Math.round(n * 10) / 10;
+const fmtQty = (n, unit) => {
+  const v = round1(n);
+  if (unit === 'pack') return `${v} pack${v === 1 ? '' : 's'}`;
+  if (unit === 'dozen') return `${v} dozen`;
+  return `${v} ${unit}${v === 1 || unit === 'oz' || unit === 'lb' ? '' : 's'}`;
+};
 
 function toast(msg) {
   const t = $('#toast');
@@ -37,63 +55,226 @@ function toast(msg) {
   toast._t = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
-function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+function save() { _hist = null; localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
 
 function emptyState() {
   return {
-    version: 1,
-    items: [],
-    history: [],     // {id, date, itemId, store, qty, price, source}
-    pastOrders: [],  // order totals imported from store history
-    draft: null,     // {created, lines: {itemId: qty}}
-    trips: [],       // {id, created, lines:[{itemId, qty, received}], status}
+    version: 2,
+    items: [],        // {id, name, unit, products:[...], rate, intervalDays}
+    history: [],      // {id, date, itemId, productId, store, packs, units, price, source}
+    pastOrders: [],   // order totals imported from store history
+    draft: null,      // {created, lines: {productId: packs}, skipped: {itemId: true}}
+    trips: [],        // {id, created, lines:[{productId, packs, received}], status}
+    notSame: [],      // pairs of item ids the person said are different things
   };
+}
+
+// ---------- upgrade from version 1 (one item per store product) ----------
+// Works out the unit and pack size from the product name where it can.
+function guessPack(name) {
+  const n = name.toLowerCase();
+  const num = re => { const m = n.match(re); return m ? Number(m[1]) : null; };
+  if (/\beggs?\b/.test(n)) {
+    const dz = num(/(\d+(?:\.\d+)?)\s*(?:dozen|dz)\b/);
+    if (dz) return { unit: 'dozen', packQty: dz };
+    const ct = num(/(\d+)\s*(?:ct|count|pk|pack)\b/);
+    if (ct) return { unit: 'dozen', packQty: round1(ct / 12) };
+    return { unit: 'dozen', packQty: 1 };
+  }
+  return { unit: 'pack', packQty: 1 };
+}
+
+function productFromV1(old) {
+  const g = guessPack(old.name || '');
+  return {
+    item: { id: old.id, name: old.name, unit: g.unit, products: [], rate: null, intervalDays: null },
+    product: {
+      id: 'p' + uid(), store: old.store, name: old.name, upc: old.upc || null, link: old.link || null,
+      packQty: g.packQty, packName: (/\b(case|flat|carton|box|bag|tray)\b/i.exec(old.name || '') || [])[1]?.toLowerCase() || null, price: old.price ?? null, timesBought: old.timesBought || 0,
+      lastBought: old.lastBought || null, lastPacks: old.usualQty || 1, usualPacks: old.usualQty || 1,
+      intervalDays: old.intervalDays || null,
+    },
+  };
+}
+
+function migrateV1(old) {
+  const s = emptyState();
+  const pidByOld = {};
+  for (const o of old.items || []) {
+    const { item, product } = productFromV1(o);
+    item.products.push(product);
+    s.items.push(item);
+    pidByOld[o.id] = product.id;
+  }
+  const prod = (oldId) => { const it = s.items.find(i => i.id === oldId); return it && it.products[0]; };
+  for (const h of old.history || []) {
+    const p = prod(h.itemId);
+    s.history.push({ id: h.id, date: h.date, itemId: h.itemId, productId: p?.id || null, store: h.store, packs: h.qty, units: h.qty * (p?.packQty || 1), price: h.price, source: h.source });
+  }
+  s.pastOrders = old.pastOrders || [];
+  if (old.draft) {
+    s.draft = { created: old.draft.created, lines: {}, skipped: {} };
+    for (const [oid, q] of Object.entries(old.draft.lines || {})) if (pidByOld[oid]) s.draft.lines[pidByOld[oid]] = q;
+  }
+  for (const t of old.trips || []) {
+    s.trips.push({ ...t, lines: t.lines.filter(l => pidByOld[l.itemId]).map(l => ({ productId: pidByOld[l.itemId], packs: l.qty, received: l.received })) });
+  }
+  return s;
 }
 
 async function load() {
   const raw = localStorage.getItem(STORE_KEY);
-  state = raw ? JSON.parse(raw) : emptyState();
+  if (raw) { state = JSON.parse(raw); return; }
+  const old = localStorage.getItem(OLD_STORE_KEY);
+  state = old ? migrateV1(JSON.parse(old)) : emptyState();
+  if (old) save();
 }
 
-// Accepts either an items file (from the order-history import) or a full backup.
+// Accepts an items file from the order-history import, or a backup (old or new).
 function importData(data) {
   if (!Array.isArray(data.items)) throw new Error('bad file');
-  if (data.history && data.trips) return data; // full backup
-  const s = emptyState();
-  s.items = data.items;
-  s.pastOrders = data.pastOrders || [];
-  return s;
+  if (data.version === 2) return data;
+  return migrateV1({ items: data.items, history: data.history || [], pastOrders: data.pastOrders || [], draft: data.draft, trips: data.trips || [] });
 }
 
+// ---------- lookups ----------
 const itemById = id => state.items.find(i => i.id === id);
+function findProduct(pid) {
+  for (const it of state.items) { const p = it.products.find(x => x.id === pid); if (p) return { item: it, product: p }; }
+  return null;
+}
+const productByUpc = code => {
+  const n = normUpc(code);
+  for (const it of state.items) { const p = it.products.find(x => x.upc && normUpc(x.upc) === n); if (p) return { item: it, product: p }; }
+  return null;
+};
+const productsNewestFirst = item => item.products.slice().sort((a, b) => (b.lastBought || '').localeCompare(a.lastBought || ''));
+const timesBought = item => item.products.reduce((s, p) => s + (p.timesBought || 0), 0);
+const itemOnList = item => state.draft && item.products.some(p => state.draft.lines[p.id]);
+
+// ---------- usage maths ----------
+// Last purchase of this item at any store: date and how many units it brought home.
+function lastPurchase(item) {
+  let date = null, units = 0, product = null;
+  for (const p of item.products) {
+    if (!p.lastBought) continue;
+    if (!date || p.lastBought > date) { date = p.lastBought; units = (p.lastPacks || 1) * p.packQty; product = p; }
+    else if (p.lastBought === date) units += (p.lastPacks || 1) * p.packQty;
+  }
+  return { date, units, product };
+}
+
+// Purchases of this item, oldest first: logged ones plus the last purchase per product from the import.
+let _hist = null;
+function purchases(item) {
+  if (!_hist) {
+    _hist = new Map();
+    for (const h of state.history) { if (!_hist.has(h.itemId)) _hist.set(h.itemId, []); _hist.get(h.itemId).push(h); }
+  }
+  const out = (_hist.get(item.id) || []).map(h => ({ date: h.date, units: h.units ?? h.packs }));
+  for (const p of item.products) {
+    if (p.lastBought && !(_hist.get(item.id) || []).some(h => h.productId === p.id && h.date === p.lastBought)) {
+      out.push({ date: p.lastBought, units: (p.lastPacks || 1) * p.packQty });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Each product's buying rhythm from the import, added up (they used to be tracked separately).
+function seedRate(item) {
+  if (item.rate) return item.rate; // set by hand, or when items were combined
+  let r = 0;
+  for (const p of item.products) if (p.intervalDays) r += (p.usualPacks || 1) * p.packQty / p.intervalDays;
+  return r || null;
+}
+function seedGap(item) {
+  if (item.intervalDays) return item.intervalDays;
+  let inv = 0;
+  for (const p of item.products) if (p.intervalDays) inv += 1 / p.intervalDays;
+  return inv ? 1 / inv : null;
+}
+
+// Use per day. Real purchases take over from the import's estimate as months of history build up:
+// everything bought before the latest purchase was used up over the time it covers.
+function usageRate(item) {
+  const seed = seedRate(item);
+  const ps = purchases(item);
+  if (ps.length < 2) return seed;
+  const span = daysBetween(ps[0].date, ps[ps.length - 1].date);
+  if (span < 14) return seed || null;
+  const last = ps[ps.length - 1].date;
+  const used = ps.filter(x => x.date < last).reduce((s, x) => s + x.units, 0);
+  const seen = used / span;
+  const w = seed ? Math.min(1, span / 90) : 1;
+  return (seed || 0) * (1 - w) + seen * w;
+}
+
+function usualGap(item) {
+  const seed = seedGap(item);
+  const ps = purchases(item);
+  const dates = [...new Set(ps.map(x => x.date))];
+  if (dates.length < 2) return seed ? Math.round(seed) : null;
+  const span = daysBetween(dates[0], dates[dates.length - 1]);
+  if (span < 14) return seed ? Math.round(seed) : null;
+  const seen = span / (dates.length - 1);
+  const w = seed ? Math.min(1, span / 90) : 1;
+  return Math.round((seed || 0) * (1 - w) + seen * w);
+}
+
+// About how much is left: each purchase adds to the stock, use takes it down day by day.
+function onHand(item, today = todayStr()) {
+  const rate = usageRate(item);
+  const ps = purchases(item);
+  if (!rate || !ps.length) return null;
+  let stock = 0, at = ps[0].date;
+  for (const x of ps) { stock = Math.max(0, stock - rate * daysBetween(at, x.date)) + x.units; at = x.date; }
+  return Math.max(0, stock - rate * Math.max(0, daysBetween(at, today)));
+}
+
+// How much to buy: what you use over a normal gap between purchases (at least a week).
+function needUnits(item) {
+  const rate = usageRate(item);
+  const gap = usualGap(item);
+  if (rate && gap) return rate * Math.max(gap, MIN_COVER_DAYS);
+  const last = lastPurchase(item);
+  return last.units || (item.products[0]?.packQty || 1);
+}
+
+const packsFor = (product, units) => Math.max(1, Math.round(units / product.packQty));
 
 function dueInfo(item, today = todayStr()) {
-  if (!item.intervalDays || !item.lastBought) return { due: false, rank: 999, label: 'Bought now and then' };
-  const since = daysBetween(item.lastBought, today);
-  const left = item.intervalDays - since;
+  const last = lastPurchase(item);
+  const rate = usageRate(item);
+  if (!last.date || !rate) return { due: false, left: 999, label: 'Bought now and then' };
+  const left = Math.round(onHand(item, today) / rate);
   let label;
-  if (left <= 0) label = `<span class="due">Due now</span> · usually every ${item.intervalDays} days`;
-  else if (left <= DUE_WINDOW_DAYS) label = `<span class="due">Due in ${left} day${left === 1 ? '' : 's'}</span>`;
-  else label = `Due in ${left} days`;
-  return { due: left <= DUE_WINDOW_DAYS, rank: left, label };
+  if (left <= 0) label = `<span class="due">Probably out</span> · last bought ${fmtDate(last.date)}`;
+  else if (left <= DUE_WINDOW_DAYS) label = `<span class="due">Runs out in about ${left} day${left === 1 ? '' : 's'}</span>`;
+  else label = `Runs out in about ${left} days`;
+  return { due: left <= DUE_WINDOW_DAYS, left, label };
 }
 
-function recordPurchase(item, qty, price, date, source) {
-  state.history.push({ id: uid(), date, itemId: item.id, store: item.store, qty, price: price ?? item.price ?? null, source });
-  if (item.lastBought && date > item.lastBought) {
-    const gap = daysBetween(item.lastBought, date);
-    if (gap >= 1) item.intervalDays = item.intervalDays ? Math.round(item.intervalDays * 0.7 + gap * 0.3) : gap;
-  }
-  if (!item.lastBought || date >= item.lastBought) item.lastBought = date;
-  item.timesBought = (item.timesBought || 0) + 1;
-  if (price != null) item.price = price;
+function recordPurchase(item, product, packs, price, date, source) {
+  const units = packs * product.packQty;
+  state.history.push({ id: uid(), date, itemId: item.id, productId: product.id, store: product.store, packs, units, price: price ?? product.price ?? null, source });
+  _hist = null;
+  if (product.lastBought === date) product.lastPacks = (product.lastPacks || 0) + packs;
+  else if (!product.lastBought || date > product.lastBought) { product.lastBought = date; product.lastPacks = packs; }
+  product.timesBought = (product.timesBought || 0) + 1;
+  if (price != null) product.price = price;
 }
 
 function openTrip() { return state.trips.find(t => t.status === 'ordered'); }
 
-// ---------- matching (for pasted lists) ----------
-const STOP = new Set(['the', 'and', 'of', 'oz', 'lb', 'lbs', 'ct', 'fl', 'pk', 'with', 'fresh', 'each', 'bag', 'great', 'value', 'members', 'mark', 'simply', 'nature', 'happy', 'farms']);
-const tokens = s => (s.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length > 1 && !STOP.has(w) && !/^\d+$/.test(w)));
+function ensureDraft() {
+  state.draft = state.draft || { created: new Date().toISOString(), lines: {}, skipped: {} };
+  state.draft.skipped = state.draft.skipped || {};
+  return state.draft;
+}
+
+// ---------- matching ----------
+const STOP = new Set(['the', 'and', 'of', 'oz', 'lb', 'lbs', 'ct', 'fl', 'pk', 'with', 'fresh', 'each', 'bag', 'great', 'value', 'members', 'mark', 'simply', 'nature', 'happy', 'farms', 'count', 'pack', 'dozen', 'dz', 'large', 'family', 'size', 'grade', 'gal', 'gallon', 'roll', 'rolls', 'reduced', 'whole']);
+const tokens = s => (s.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length > 1 && !STOP.has(w) && !/^\d+$/.test(w)).map(w => w.replace(/(?<=..)s$/, '')));
 function bestMatches(text, n = 3) {
   const q = tokens(text);
   if (!q.length) return [];
@@ -101,9 +282,29 @@ function bestMatches(text, n = 3) {
     const t = new Set(tokens(it.name));
     let hit = 0;
     for (const w of q) if (t.has(w) || [...t].some(x => x.startsWith(w) || w.startsWith(x))) hit++;
-    const score = hit / q.length + (it.timesBought || 0) * 0.01;
-    return { it, score };
+    return { it, score: hit / q.length + timesBought(it) * 0.01 };
   }).filter(x => x.score >= 0.5).sort((a, b) => b.score - a.score).slice(0, n).map(x => x.it);
+}
+
+// Items at different stores whose names share most of their words: probably the same thing.
+function possibleDuplicates(limit = 6) {
+  const out = [];
+  const seen = new Set(state.notSame || []);
+  const toks = state.items.map(i => ({ i, t: new Set(tokens(i.name)), stores: new Set(i.products.map(p => p.store)) }));
+  for (let a = 0; a < toks.length; a++) {
+    for (let b = a + 1; b < toks.length; b++) {
+      const A = toks[a], B = toks[b];
+      if ([...A.stores].some(s => B.stores.has(s))) continue;
+      if (!A.t.size || !B.t.size) continue;
+      const shared = [...A.t].filter(w => B.t.has(w)).length;
+      const score = shared / Math.min(A.t.size, B.t.size);
+      if (score < 0.6 || shared < 1) continue;
+      const key = [A.i.id, B.i.id].sort().join('|');
+      if (seen.has(key)) continue;
+      out.push({ a: A.i, b: B.i, key, score: score + Math.min(timesBought(A.i), timesBought(B.i)) * 0.01 });
+    }
+  }
+  return out.sort((x, y) => y.score - x.score).slice(0, limit);
 }
 
 // ---------- rendering ----------
@@ -132,6 +333,26 @@ function renderWelcome() {
     <p class="muted small">No file? Tap My Items to add items by hand, or Scan to add them by barcode.</p></div>`;
 }
 
+// "15 dozen case", "2.5 dozen flat", "1 gal": how one pack is described in the picker.
+function packLabel(item, p) {
+  const kind = (p.packName || '').trim();
+  if (item.unit === 'pack') return kind || 'pack';
+  return `${fmtQty(p.packQty, item.unit)}${kind ? ' ' + kind : ''}`;
+}
+
+function recCard(item, info) {
+  const need = needUnits(item);
+  const last = lastPurchase(item).product;
+  return `<li class="rec">
+    <button class="rec-main" data-act="pick-item" data-id="${item.id}">
+      <span class="name"><b>${esc(item.name)}</b></span>
+      <span class="meta">Need about <b>${esc(fmtQty(need, item.unit))}</b> · ${info.label}</span>
+      <span class="meta">${item.products.length} option${item.products.length === 1 ? '' : 's'}${last ? ' · last from ' + esc(STORES[last.store].short) : ''}</span>
+    </button>
+    <button class="link small" data-act="skip-item" data-id="${item.id}">Not this time</button>
+  </li>`;
+}
+
 function renderShop() {
   if (!state.items.length) return renderWelcome();
   let html = '';
@@ -149,95 +370,100 @@ function renderShop() {
   }
 
   const d = state.draft;
-  if (!d || !Object.keys(d.lines).length) {
-    const dueCount = state.items.filter(i => dueInfo(i).due).length;
-    html += `<div class="card">
-      <h2>Start this week's list</h2>
-      <p class="muted">${dueCount} items look due, based on how often you buy them.</p>
-      <div class="row wrap">
-        <button class="btn" data-act="suggest">Build suggested list</button>
-        <button class="btn secondary" data-act="paste">Paste from Samsung Notes</button>
-        <button class="btn secondary" data-act="blank">Start empty</button>
-      </div></div>`;
-    return html;
-  }
+  const skipped = d?.skipped || {};
+  const today = todayStr();
+  const scored = state.items.filter(i => !itemOnList(i) && !skipped[i.id]).map(i => ({ i, r: dueInfo(i, today) }));
+  const due = scored.filter(x => x.r.due).sort((a, b) => a.r.left - b.r.left);
+  const soon = scored.filter(x => !x.r.due && x.r.left <= SOON_DAYS).sort((a, b) => a.r.left - b.r.left);
 
-  const lines = Object.entries(d.lines).map(([id, qty]) => ({ item: itemById(id), qty })).filter(l => l.item);
-  const total = lines.reduce((s, l) => s + (l.item.price || 0) * l.qty, 0);
+  // Shopping list, by store
+  const lines = Object.entries(d?.lines || {}).map(([pid, packs]) => ({ ...findProduct(pid), packs })).filter(l => l.product);
+  const total = lines.reduce((s, l) => s + (l.product.price || 0) * l.packs, 0);
   html += `<div class="card">
-    <div class="row between"><h2>This week's list</h2><span class="muted">${lines.length} items · about ${money(total)}</span></div>
-    <input type="search" id="add-search" placeholder="Add an item…" autocomplete="off">
+    <div class="row between"><h2>Shopping list</h2><span class="muted">${lines.length} items${total ? ' · about ' + money(total) : ''}</span></div>
+    <input type="search" id="add-search" placeholder="Add something else…" autocomplete="off">
     <ul class="list" id="add-results"></ul>
-    <div class="row wrap" style="margin-top:8px">
+    ${lines.length ? '' : '<p class="muted small">Tap an item under Recommended to add it here.</p>'}
+    <div class="row wrap" style="margin-top:6px">
       <button class="link" data-act="paste">Paste a list</button>
-      <button class="link" data-act="suggest">Add all due items</button>
-      <button class="link" data-act="clear-draft">Clear list</button>
-    </div>
-  </div>`;
-
+      ${d ? '<button class="link" data-act="clear-draft">Start over</button>' : ''}
+    </div>`;
   for (const sid of STORE_IDS) {
-    const ls = lines.filter(l => l.item.store === sid).sort((a, b) => a.item.name.localeCompare(b.item.name));
+    const ls = lines.filter(l => l.product.store === sid).sort((a, b) => a.item.name.localeCompare(b.item.name));
     if (!ls.length) continue;
-    const sub = ls.reduce((s, l) => s + (l.item.price || 0) * l.qty, 0);
-    html += `<div class="card"><div class="row between"><h2>${storeTag(sid)} ${esc(STORES[sid].name)}</h2><span class="muted">${ls.length} · ${money(sub)}</span></div><ul class="list">`;
-    for (const { item, qty } of ls) {
+    const sub = ls.reduce((s, l) => s + (l.product.price || 0) * l.packs, 0);
+    html += `<h3 class="row between"><span>${storeTag(sid)} ${esc(STORES[sid].name)}</span><span class="muted">${ls.length} · ${money(sub)}</span></h3><ul class="list">`;
+    for (const { item, product, packs } of ls) {
       html += `<li>
-        <div class="grow"><div class="name">${esc(item.name)}</div><div class="meta">${money(item.price)} · ${dueInfo(item).label}</div></div>
-        <input type="number" class="qty" min="0" value="${qty}" data-act="qty" data-id="${item.id}" aria-label="Quantity">
-        <button class="link" data-act="remove-line" data-id="${item.id}" aria-label="Remove">✕</button>
+        <div class="grow"><div class="name">${esc(item.name)}</div>
+          <div class="meta">${esc(packLabel(item, product))} · ${esc(product.name)}${item.unit !== 'pack' ? ' · total ' + esc(fmtQty(packs * product.packQty, item.unit)) : ''}${product.price != null ? ' · ' + money(product.price) + ' each' : ''}</div></div>
+        <input type="number" class="qty" min="0" value="${packs}" data-act="qty" data-pid="${product.id}" aria-label="How many">
+        <button class="link" data-act="remove-line" data-pid="${product.id}" aria-label="Remove">✕</button>
       </li>`;
     }
-    html += `</ul></div>`;
+    html += `</ul>`;
   }
+  if (lines.length) html += `<button class="btn block" data-act="ready" style="margin-top:10px">Ready: list is final</button>
+    <p class="muted small">Saves the list and gives you text to hand to Claude to load the carts. You still check out yourself.</p>`;
+  html += `</div>`;
 
-  const soon = state.items.filter(i => !d.lines[i.id] && i.intervalDays).map(i => ({ i, r: dueInfo(i) }))
-    .filter(x => x.r.rank <= 7).sort((a, b) => a.r.rank - b.r.rank).slice(0, 15);
+  html += `<div class="card"><h2>Recommended (${due.length})</h2>`;
+  if (!due.length) html += `<p class="muted">Nothing looks like it's running out this week.</p>`;
+  else html += `<p class="muted small">Based on how fast you use each item, whatever store it came from. Tap an item to choose the pack and how many.</p><ul class="list">${due.map(x => recCard(x.i, x.r)).join('')}</ul>`;
+  html += `</div>`;
+
   if (soon.length) {
-    html += `<div class="card"><h2>Coming due soon</h2><ul class="list">`;
-    for (const { i, r } of soon) {
-      html += `<li><div class="grow"><div class="name">${storeTag(i.store)} ${esc(i.name)}</div><div class="meta">${r.label}</div></div>
-        <button class="link" data-act="add-line" data-id="${i.id}">Add</button></li>`;
-    }
-    html += `</ul></div>`;
+    html += `<details class="card"><summary><b>Coming up in the next two weeks (${soon.length})</b></summary><ul class="list">${soon.slice(0, 20).map(x => recCard(x.i, x.r)).join('')}</ul></details>`;
   }
-
-  html += `<div class="card"><button class="btn block" data-act="ready">Ready: list is final</button>
-    <p class="muted small">This saves the list and gives you text to hand to Claude to load the carts. You still check out yourself.</p></div>`;
+  const skippedItems = Object.keys(skipped).map(itemById).filter(Boolean);
+  if (skippedItems.length) html += `<p class="muted small" style="text-align:center">${skippedItems.length} skipped this time · <button class="link small" data-act="unskip">Show again</button></p>`;
   return html;
 }
 
 function renderItems() {
   let list = state.items.slice();
-  if (ui.itemStore !== 'all') list = list.filter(i => i.store === ui.itemStore);
+  if (ui.itemStore !== 'all') list = list.filter(i => i.products.some(p => p.store === ui.itemStore));
   if (ui.itemSearch) {
     const q = ui.itemSearch.toLowerCase();
-    list = list.filter(i => i.name.toLowerCase().includes(q) || (i.upc || '').includes(q));
+    list = list.filter(i => i.name.toLowerCase().includes(q) || i.products.some(p => p.name.toLowerCase().includes(q) || (p.upc || '').includes(q)));
   }
-  if (ui.itemSort === 'often') list.sort((a, b) => (b.timesBought || 0) - (a.timesBought || 0) || a.name.localeCompare(b.name));
+  if (ui.itemSort === 'often') list.sort((a, b) => timesBought(b) - timesBought(a) || a.name.localeCompare(b.name));
   if (ui.itemSort === 'name') list.sort((a, b) => a.name.localeCompare(b.name));
-  if (ui.itemSort === 'due') list.sort((a, b) => dueInfo(a).rank - dueInfo(b).rank);
+  if (ui.itemSort === 'due') list.sort((a, b) => dueInfo(a).left - dueInfo(b).left);
+
+  let html = '';
+  const dups = ui.itemSearch ? [] : possibleDuplicates();
+  if (dups.length) {
+    html += `<div class="card"><h2>Same thing, different store?</h2>
+      <p class="muted small">Combining them lets the app see that eggs from Sam's and eggs from Walmart are the same eggs.</p><ul class="list">`;
+    for (const d of dups) {
+      html += `<li><div class="grow"><div class="name">${storeTag(d.a.products[0].store)} ${esc(d.a.name)}</div><div class="name">${storeTag(d.b.products[0].store)} ${esc(d.b.name)}</div></div>
+        <div style="display:flex;flex-direction:column;gap:2px"><button class="link" data-act="combine" data-a="${d.a.id}" data-b="${d.b.id}">Combine</button><button class="link small muted" data-act="not-same" data-key="${d.key}">Different</button></div></li>`;
+    }
+    html += `</ul></div>`;
+  }
 
   const chip = (v, label) => `<button class="chip ${ui.itemStore === v ? 'on' : ''}" data-act="filter-store" data-v="${v}">${label}</button>`;
-  let html = `<div class="card">
+  html += `<div class="card">
     <input type="search" id="item-search" placeholder="Search ${state.items.length} items or a barcode" value="${esc(ui.itemSearch)}">
     <div class="chips" style="margin-top:8px">${chip('all', 'All')}${STORE_IDS.map(s => chip(s, STORES[s].short)).join('')}</div>
     <div class="row between">
       <select id="item-sort" style="width:auto">
         <option value="often" ${ui.itemSort === 'often' ? 'selected' : ''}>Most bought</option>
-        <option value="due" ${ui.itemSort === 'due' ? 'selected' : ''}>Due soonest</option>
+        <option value="due" ${ui.itemSort === 'due' ? 'selected' : ''}>Runs out soonest</option>
         <option value="name" ${ui.itemSort === 'name' ? 'selected' : ''}>A to Z</option>
       </select>
       <button class="btn" data-act="new-item">+ Add item</button>
     </div>
   </div><div class="card"><ul class="list">`;
   for (const i of list.slice(0, 400)) {
-    const inList = state.draft && state.draft.lines[i.id];
+    const rate = usageRate(i);
+    const stores = [...new Set(i.products.map(p => p.store))];
     html += `<li>
       <div class="grow" data-act="edit-item" data-id="${i.id}" style="cursor:pointer">
-        <div class="name">${storeTag(i.store)} ${esc(i.name)}</div>
-        <div class="meta">${money(i.price)} · bought ${i.timesBought || 0}× · ${i.intervalDays ? 'about every ' + i.intervalDays + ' days' : 'now and then'}${i.upc ? '' : ' · no barcode yet'}</div>
+        <div class="name">${stores.map(storeTag).join(' ')} ${esc(i.name)}</div>
+        <div class="meta">${i.products.length > 1 ? i.products.length + ' products · ' : ''}${rate ? 'uses about ' + esc(fmtQty(rate * 7, i.unit)) + ' a week' : 'bought now and then'} · ${dueInfo(i).label}${i.products.some(p => !p.upc) ? ' · no barcode yet' : ''}</div>
       </div>
-      <button class="link" data-act="${inList ? 'remove-line' : 'add-line'}" data-id="${i.id}">${inList ? 'On list' : 'Add'}</button>
     </li>`;
   }
   if (!list.length) html += `<li class="muted">No items match.</li>`;
@@ -251,7 +477,7 @@ function renderScan() {
   return `<div class="card">
     <h2>${trip ? 'Scan your delivery in' : 'Scan an item'}</h2>
     <p class="muted">${trip
-      ? 'Each item you scan is checked off the order and added to History.'
+      ? 'Each item you scan is checked off the order and added to History. The barcode tells the app how much you bought.'
       : 'Scan a product to log a purchase, add it to your list, or add a new item.'}</p>
     <video id="scan-video" playsinline muted ${canDetect ? '' : 'hidden'}></video>
     ${canDetect
@@ -270,19 +496,20 @@ function renderTripRemaining(trip) {
   const left = trip.lines.filter(l => !l.received);
   if (!left.length) return `<div class="card"><p>Everything from this order is scanned in.</p></div>`;
   return `<div class="card"><h2>Not scanned yet (${left.length})</h2><ul class="list">${left.map(l => {
-    const it = itemById(l.itemId);
-    return it ? `<li><div class="grow"><div class="name">${storeTag(it.store)} ${esc(it.name)}</div><div class="meta">${l.qty}× ${it.upc ? '' : '· no barcode on file, tap Received'}</div></div>
-      <button class="link" data-act="receive-line" data-id="${it.id}">Received</button></li>` : '';
+    const f = findProduct(l.productId);
+    if (!f) return '';
+    const { item, product } = f;
+    return `<li><div class="grow"><div class="name">${storeTag(product.store)} ${esc(item.name)}</div><div class="meta">${l.packs}× ${esc(product.name)} ${product.upc ? '' : '· no barcode on file, tap Received'}</div></div>
+      <button class="link" data-act="receive-line" data-pid="${product.id}">Received</button></li>`;
   }).join('')}</ul></div>`;
 }
 
 function renderHistory() {
   const today = todayStr();
   const ym = today.slice(0, 7);
-  // spend comes from imported order totals plus purchases logged in the app
   const spend = [];
   for (const o of state.pastOrders) spend.push({ date: o.date, store: o.store, amt: o.total });
-  for (const h of state.history) if (h.price != null) spend.push({ date: h.date, store: h.store, amt: h.price * h.qty });
+  for (const h of state.history) if (h.price != null) spend.push({ date: h.date, store: h.store, amt: h.price * h.packs });
 
   const byMonth = {};
   for (const s of spend) {
@@ -316,7 +543,8 @@ function renderHistory() {
   if (!recent.length) html += `<p class="muted">Nothing logged yet. Scan items in when a delivery arrives.</p>`;
   else html += `<ul class="list">${recent.map(h => {
     const it = itemById(h.itemId);
-    return `<li><div class="grow"><div class="name">${storeTag(h.store)} ${esc(it ? it.name : 'Deleted item')}</div><div class="meta">${fmtDate(h.date)} · ${h.qty}× ${money(h.price)}</div></div></li>`;
+    const units = it && it.unit !== 'pack' && h.units ? ' (' + fmtQty(h.units, it.unit) + ')' : '';
+    return `<li><div class="grow"><div class="name">${storeTag(h.store)} ${esc(it ? it.name : 'Deleted item')}</div><div class="meta">${fmtDate(h.date)} · ${h.packs}×${esc(units)} ${money(h.price)}</div></div></li>`;
   }).join('')}</ul>`;
   html += `</div>`;
 
@@ -335,44 +563,171 @@ function openDialog(html) {
   return dlg;
 }
 const closeDialog = () => $('#dlg').close();
+const unitSelect = (name, cur) => `<select name="${name}">${UNITS.map(u => `<option value="${u}" ${u === cur ? 'selected' : ''}>${u}</option>`).join('')}</select>`;
+const storeSelect = (name, cur) => `<select name="${name}">${STORE_IDS.map(s => `<option value="${s}" ${cur === s ? 'selected' : ''}>${STORES[s].name}</option>`).join('')}</select>`;
+
+function productFields(p, idx, unit) {
+  return `<fieldset class="prod" data-idx="${idx}">
+    <div class="row between"><span>${storeTag(p.store)} <span class="small">${esc(p.name)}</span></span>
+      ${idx === 'new' ? '' : `<button type="button" class="link small" data-act="drop-product" data-idx="${idx}">Remove</button>`}</div>
+    <div class="row">
+      <label class="field" style="flex:1">Store${storeSelect('store', p.store)}</label>
+      <label class="field" style="flex:1">One pack holds (<span class="unit-word">${esc(unit)}</span>)<input type="number" step="0.01" min="0.01" name="packQty" value="${p.packQty}"></label>
+    </div>
+    <label class="field">Pack type (case, flat, carton…)<input type="text" name="packName" value="${esc(p.packName ?? '')}" placeholder="optional"></label>
+    <label class="field">Product name<input type="text" name="pname" value="${esc(p.name)}"></label>
+    <div class="row">
+      <label class="field" style="flex:1">Price per pack ($)<input type="number" step="0.01" name="price" value="${p.price ?? ''}"></label>
+      <label class="field" style="flex:1">Barcode<input type="text" inputmode="numeric" name="upc" value="${esc(p.upc ?? '')}"></label>
+    </div>
+    <label class="field">Product link (optional)<input type="text" name="link" value="${esc(p.link ?? '')}"></label>
+  </fieldset>`;
+}
 
 function editItemDialog(item, opts = {}) {
   const isNew = !item;
-  item = item || { id: 'i' + uid(), name: opts.name || '', store: opts.store || 'walmart', upc: opts.upc || null, price: null, lastBought: null, timesBought: 0, intervalDays: null, usualQty: 1, link: null };
+  const blankProduct = () => ({ id: 'p' + uid(), store: opts.store || 'walmart', name: opts.name || '', upc: opts.upc || null, link: null, packQty: 1, price: null, timesBought: 0, lastBought: null, lastPacks: 1, usualPacks: 1, intervalDays: null });
+  item = item || { id: 'i' + uid(), name: opts.name || '', unit: 'pack', products: [blankProduct()], rate: null, intervalDays: null };
+  const dropped = new Set();
+  const rate = usageRate(item);
   const dlg = openDialog(`<form method="dialog" id="item-form">
     <h2>${isNew ? 'New item' : 'Edit item'}</h2>
-    <label class="field">Name<input type="text" name="name" value="${esc(item.name)}" required></label>
-    <label class="field">Store<select name="store">${STORE_IDS.map(s => `<option value="${s}" ${item.store === s ? 'selected' : ''}>${STORES[s].name}</option>`).join('')}</select></label>
+    <label class="field">Item (what you use up, any brand)<input type="text" name="name" value="${esc(item.name)}" required></label>
     <div class="row">
-      <label class="field" style="flex:1">Price ($)<input type="number" step="0.01" name="price" value="${item.price ?? ''}"></label>
-      <label class="field" style="flex:1">Usual qty<input type="number" min="1" name="usualQty" value="${item.usualQty || 1}"></label>
+      <label class="field" style="flex:1">Measured in${unitSelect('unit', item.unit)}</label>
+      <label class="field" style="flex:1">Use per week<input type="number" step="0.1" min="0" name="perWeek" value="${rate ? round1(rate * 7) : ''}" placeholder="learned"></label>
     </div>
-    <div class="row">
-      <label class="field" style="flex:1">Buy about every (days)<input type="number" min="1" name="intervalDays" value="${item.intervalDays ?? ''}" placeholder="now and then"></label>
-      <label class="field" style="flex:1">Last bought<input type="date" name="lastBought" value="${item.lastBought ?? ''}"></label>
-    </div>
-    <label class="field">Barcode<input type="text" inputmode="numeric" name="upc" value="${esc(item.upc ?? '')}"></label>
-    <label class="field">Product link (optional)<input type="text" name="link" value="${esc(item.link ?? '')}"></label>
-    ${opts.logPurchase ? `<label class="row small" style="margin-bottom:10px"><input type="checkbox" name="log" checked> Log as bought today</label>` : ''}
-    <div class="row between">
+    <h3>Products</h3>
+    <p class="muted small">The exact thing you buy at each store. The pack size is how the app turns a scan into an amount.</p>
+    <div id="prod-list">${item.products.map((p, k) => productFields(p, k, item.unit)).join('')}</div>
+    ${isNew ? '' : `<div class="row wrap"><button type="button" class="link" data-act="combine-pick" data-id="${item.id}">Combine with another item…</button></div>`}
+    ${opts.logPurchase ? `<label class="row small" style="margin:10px 0"><input type="checkbox" name="log" checked> Log as bought today</label>` : ''}
+    <div class="row between" style="margin-top:10px">
       ${isNew ? '<span></span>' : `<button type="button" class="btn danger" data-act="delete-item" data-id="${item.id}">Delete</button>`}
       <div class="row"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn" value="save">Save</button></div>
     </div></form>`);
-  $('#item-form', dlg).addEventListener('submit', e => {
-    const f = new FormData(e.target);
+  const form = $('#item-form', dlg);
+  form.querySelector('[name=unit]').addEventListener('change', e => form.querySelectorAll('.unit-word').forEach(s => { s.textContent = e.target.value; }));
+  form.addEventListener('click', e => {
+    const b = e.target.closest('[data-act="drop-product"]');
+    if (!b) return;
+    e.stopPropagation();
+    if (item.products.length - dropped.size <= 1) return toast('An item needs at least one product');
+    dropped.add(Number(b.dataset.idx)); b.closest('fieldset').remove();
+  });
+  form.addEventListener('submit', () => {
+    const f = new FormData(form);
     item.name = f.get('name').trim();
-    item.store = f.get('store');
-    item.price = f.get('price') ? Number(f.get('price')) : null;
-    item.usualQty = Number(f.get('usualQty')) || 1;
-    item.intervalDays = f.get('intervalDays') ? Number(f.get('intervalDays')) : null;
-    item.lastBought = f.get('lastBought') || null;
-    item.upc = f.get('upc').trim() || null;
-    item.link = f.get('link').trim() || null;
+    item.unit = f.get('unit');
+    for (const fs of form.querySelectorAll('fieldset.prod')) {
+      const p = item.products[Number(fs.dataset.idx)];
+      const v = n => fs.querySelector(`[name=${n}]`).value.trim();
+      p.store = v('store'); p.name = v('pname') || item.name;
+      p.packQty = Number(v('packQty')) || 1;
+      p.packName = v('packName') || null;
+      p.price = v('price') ? Number(v('price')) : null;
+      p.upc = v('upc') || null; p.link = v('link') || null;
+    }
+    item.products = item.products.filter((_, k) => !dropped.has(k));
+    for (const h of state.history) if (h.itemId === item.id) { const p = item.products.find(x => x.id === h.productId); if (p) h.units = h.packs * p.packQty; }
+    const pw = f.get('perWeek');
+    const oldWeek = rate ? round1(rate * 7) : null;
+    if (pw !== '' && Number(pw) !== oldWeek) item.rate = Number(pw) / 7 || null;
     if (isNew) state.items.push(item);
-    if (f.get('log')) recordPurchase(item, 1, item.price, todayStr(), 'scan');
+    if (f.get('log')) recordPurchase(item, item.products[0], 1, item.products[0].price, todayStr(), 'scan');
     save(); render(); toast(isNew ? 'Item added' : 'Saved');
     if (opts.onSave) opts.onSave(item);
   });
+}
+
+// Merge item b into item a: products move over, usage adds up (they were counted separately).
+function combineItems(a, b) {
+  if (a.unit === 'pack' && b.unit !== 'pack') a.unit = b.unit;
+  const ra = seedRate(a), rb = seedRate(b);
+  const ga = seedGap(a), gb = seedGap(b);
+  a.products.push(...b.products);
+  a.rate = ra || rb ? (ra || 0) + (rb || 0) : null;
+  a.intervalDays = ga && gb ? Math.round(1 / (1 / ga + 1 / gb)) : Math.round(ga || gb) || null;
+  for (const h of state.history) if (h.itemId === b.id) { h.itemId = a.id; const p = a.products.find(x => x.id === h.productId); if (p) h.units = h.packs * p.packQty; }
+  if (state.draft?.skipped?.[b.id]) delete state.draft.skipped[b.id];
+  state.items = state.items.filter(i => i !== b);
+  _hist = null;
+}
+
+function combineDialog(a, b) {
+  const all = [...a.products, ...b.products];
+  const unit = a.unit !== 'pack' ? a.unit : b.unit;
+  openDialog(`<form method="dialog" id="combine-form">
+    <h2>Combine into one item</h2>
+    <label class="field">Name<input type="text" name="name" value="${esc(a.name.length <= b.name.length ? a.name : b.name)}"></label>
+    <label class="field">Measured in${unitSelect('unit', unit)}</label>
+    <p class="muted small">How much does one pack of each hold, and what kind of pack is it? For eggs in dozens: an 18-count carton is 1.5, a 30-egg flat is 2.5, a 15-dozen case is 15.</p>
+    <ul class="list">${all.map((p, k) => `<li><div class="grow"><div class="name">${storeTag(p.store)} ${esc(p.name)}</div></div>
+      <input type="number" class="qty" step="0.01" min="0.01" name="pq${k}" value="${p.packQty}" aria-label="Pack holds">
+      <input type="text" class="ptype" name="pt${k}" value="${esc(p.packName ?? '')}" placeholder="case, flat…" aria-label="Pack type"></li>`).join('')}</ul>
+    <div class="row between" style="margin-top:10px"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn" value="ok">Combine</button></div>
+  </form>`);
+  $('#combine-form').addEventListener('submit', e => {
+    const f = new FormData(e.target);
+    all.forEach((p, k) => { p.packQty = Number(f.get('pq' + k)) || 1; p.packName = String(f.get('pt' + k) || '').trim() || null; });
+    a.unit = b.unit = f.get('unit');
+    a.rate = b.rate = null; a.intervalDays = b.intervalDays = null; // rework from the new pack sizes
+    combineItems(a, b);
+    a.name = f.get('name').trim() || a.name;
+    save(); render(); toast('Combined');
+  });
+}
+
+function combinePickDialog(a) {
+  openDialog(`<h2>Combine "${esc(a.name)}" with…</h2>
+    <input type="search" id="combine-search" placeholder="Search your items" autocomplete="off">
+    <ul class="list" id="combine-results"></ul>
+    <div class="row" style="margin-top:10px"><button class="btn secondary" data-act="close-dlg">Cancel</button></div>`);
+  const box = $('#combine-results');
+  const show = q => {
+    const ql = q.toLowerCase();
+    const found = (q ? state.items.filter(i => i !== a && i.name.toLowerCase().includes(ql)) : bestMatches(a.name, 8).filter(i => i !== a)).slice(0, 10);
+    box.innerHTML = found.map(i => `<li><div class="grow">${[...new Set(i.products.map(p => p.store))].map(storeTag).join(' ')} ${esc(i.name)}</div><button class="link" data-act="combine" data-a="${a.id}" data-b="${i.id}">Pick</button></li>`).join('') || '<li class="muted">No match</li>';
+  };
+  $('#combine-search').addEventListener('input', e => show(e.target.value.trim()));
+  show('');
+}
+
+// Tap an item: choose the pack, then how many, then add it to the shopping list.
+function pickDialog(item) {
+  const need = needUnits(item);
+  const prods = productsNewestFirst(item);
+  let sel = prods[0];
+  let qty = packsFor(sel, need);
+  const dlg = openDialog(`<h2>${esc(item.name)}</h2>
+    <p class="muted">You need about ${esc(fmtQty(need, item.unit))}. Pick one:</p>
+    <div class="options" id="pick-opts">${prods.map(p => `<button type="button" class="option" data-pick="${p.id}">
+      <span class="row between"><span>${storeTag(p.store)} <b>${esc(packLabel(item, p))}</b></span><span>${money(p.price)}</span></span>
+      <span class="opt-name">${esc(p.name)}</span>
+      <span class="opt-meta">${p.lastBought ? 'last bought ' + fmtDate(p.lastBought) : 'not bought yet'}</span>
+    </button>`).join('')}</div>
+    <div class="qty-row">
+      <span>How many</span>
+      <div class="row"><button type="button" class="step" data-step="-1" aria-label="One less">−</button>
+        <input type="number" id="pick-qty" class="qty" min="1" value="${qty}">
+        <button type="button" class="step" data-step="1" aria-label="One more">+</button></div>
+    </div>
+    <p class="muted small" id="pick-total"></p>
+    <div class="row between"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button type="button" class="btn" id="pick-add">Add to list</button></div>`);
+  const qtyIn = $('#pick-qty', dlg);
+  const paint = () => {
+    dlg.querySelectorAll('[data-pick]').forEach(b => b.classList.toggle('on', b.dataset.pick === sel.id));
+    qty = Math.max(1, Number(qtyIn.value) || 1);
+    const amt = item.unit === 'pack' ? '' : ' = ' + fmtQty(qty * sel.packQty, item.unit);
+    $('#pick-total', dlg).textContent = `${qty} × ${packLabel(item, sel)} at ${STORES[sel.store].short}${amt}${sel.price != null ? ' · ' + money(sel.price * qty) : ''}`;
+  };
+  dlg.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {
+    sel = prods.find(p => p.id === b.dataset.pick); qtyIn.value = packsFor(sel, need); paint();
+  }));
+  dlg.querySelectorAll('[data-step]').forEach(b => b.addEventListener('click', () => { qtyIn.value = Math.max(1, (Number(qtyIn.value) || 1) + Number(b.dataset.step)); paint(); }));
+  qtyIn.addEventListener('input', paint);
+  $('#pick-add', dlg).addEventListener('click', () => addLine(sel.id, qty));
+  paint();
 }
 
 function pasteDialog() {
@@ -387,21 +742,21 @@ function pasteResultsDialog(text) {
   const lines = text.split(/\n+/).map(s => s.replace(/^[\s\-*•☐☑✓\d.)]+/, '').trim()).filter(Boolean);
   const rows = lines.map((line, idx) => {
     const m = bestMatches(line);
-    const opts = m.map((it, k) => `<option value="${it.id}" ${k === 0 ? 'selected' : ''}>${esc(STORES[it.store].short)}: ${esc(it.name)}</option>`).join('');
+    const opts = m.flatMap((it, k) => productsNewestFirst(it).map((p, j) => `<option value="${p.id}" ${k === 0 && j === 0 ? 'selected' : ''}>${esc(STORES[p.store].short)}: ${esc(p.name)}</option>`)).join('');
     return `<li><div class="grow"><div class="name">${esc(line)}</div>
       <select data-line="${idx}" data-text="${esc(line)}">${opts}<option value="" ${m.length ? '' : 'selected'}>New item…</option><option value="skip">Skip</option></select></div></li>`;
   }).join('');
   openDialog(`<h2>Check the matches</h2>
-    <p class="muted">Pick the right product for each line. "New item" lets you add it.</p>
+    <p class="muted">Pick the right product for each line. "New item" adds it.</p>
     <ul class="list" id="paste-rows">${rows}</ul>
-    <label class="field">Store for new items<select id="paste-store">${STORE_IDS.map(s => `<option value="${s}">${STORES[s].name}</option>`).join('')}</select></label>
+    <label class="field">Store for new items${storeSelect('paste-store', 'walmart').replace('name="paste-store"', 'id="paste-store"')}</label>
     <div class="row between"><button class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn" data-act="paste-apply">Add to list</button></div>`);
 }
 
 function readyDialog(trip) {
   const text = cartText(trip);
   openDialog(`<h2>List ready</h2>
-    <p class="muted">Copy this and paste it to Claude in your project chat, and ask it to load the carts. Claude adds the items but won't check out.</p>
+    <p class="muted">Copy this and paste it to Claude, and ask it to load the carts. Claude adds the items but won't check out.</p>
     <pre class="listout" id="trip-text">${esc(text)}</pre>
     <div class="row wrap between">
       <button class="btn secondary" data-act="close-dlg">Close</button>
@@ -412,10 +767,10 @@ function readyDialog(trip) {
 function cartText(trip) {
   let out = `Please load these into my carts (don't check out):\n`;
   for (const sid of STORE_IDS) {
-    const ls = trip.lines.map(l => ({ it: itemById(l.itemId), qty: l.qty })).filter(x => x.it && x.it.store === sid);
+    const ls = trip.lines.map(l => ({ ...findProduct(l.productId), packs: l.packs })).filter(x => x.product && x.product.store === sid);
     if (!ls.length) continue;
     out += `\n${STORES[sid].name} (${ls.length} items)\n`;
-    for (const { it, qty } of ls) out += `- ${qty} x ${it.name}${it.link ? ' ' + it.link : ''}${it.upc ? ' [UPC ' + it.upc + ']' : ''}\n`;
+    for (const { product, packs } of ls) out += `- ${packs} x ${product.name}${product.link ? ' ' + product.link : ''}${product.upc ? ' [UPC ' + product.upc + ']' : ''}\n`;
   }
   return out;
 }
@@ -467,27 +822,28 @@ async function lookupProductName(code) {
 
 async function handleCode(code) {
   const status = $('#scan-status');
-  const n = normUpc(code);
-  const item = state.items.find(i => i.upc && normUpc(i.upc) === n);
+  const found = productByUpc(code);
   const trip = openTrip();
   const today = todayStr();
 
-  if (item && trip) {
-    const line = trip.lines.find(l => l.itemId === item.id && !l.received);
+  if (found && trip) {
+    const line = trip.lines.find(l => l.productId === found.product.id && !l.received);
     if (line) {
       line.received = true;
-      recordPurchase(item, line.qty, item.price, today, 'delivery');
+      recordPurchase(found.item, found.product, line.packs, found.product.price, today, 'delivery');
       finishTripIfDone(trip);
       save(); render();
-      toast(`Checked off: ${item.name}`);
+      toast(`Checked off: ${found.item.name} (${fmtQty(line.packs * found.product.packQty, found.item.unit)})`);
       return;
     }
   }
-  if (item) {
-    openDialog(`<h2>${esc(item.name)}</h2><p class="muted">${STORES[item.store].name} · ${money(item.price)} · bought ${item.timesBought || 0}×</p>
+  if (found) {
+    const { item, product } = found;
+    openDialog(`<h2>${esc(item.name)}</h2><p class="muted">${storeTag(product.store)} ${esc(product.name)} · ${esc(fmtQty(product.packQty, item.unit))} a pack · ${money(product.price)}</p>
+      <label class="field">How many packs<input type="number" id="log-packs" min="1" value="1"></label>
       <div class="row wrap">
-        <button class="btn" data-act="log-today" data-id="${item.id}">Log as bought today</button>
-        <button class="btn secondary" data-act="add-line" data-id="${item.id}">Add to this week's list</button>
+        <button class="btn" data-act="log-today" data-pid="${product.id}">Log as bought today</button>
+        <button class="btn secondary" data-act="pick" data-pid="${product.id}" data-packs="${packsFor(product, needUnits(item))}">Add to shopping list</button>
         <button class="btn secondary" data-act="close-dlg">Cancel</button>
       </div>`);
     return;
@@ -496,20 +852,64 @@ async function handleCode(code) {
   const name = await lookupProductName(code);
   if (status) status.textContent = '';
   if (trip) {
-    // maybe an item on the order that has no barcode yet: let the person link it
-    const unlinked = trip.lines.filter(l => !l.received).map(l => itemById(l.itemId)).filter(i => i && !i.upc);
+    // maybe a product on the order that has no barcode yet: let the person link it
+    const unlinked = trip.lines.filter(l => !l.received).map(l => findProduct(l.productId)).filter(f => f && !f.product.upc);
     if (unlinked.length) {
-      openDialog(`<h2>New barcode</h2><p class="muted">${esc(name || code)}. Is it one of these items from the order?</p>
-        <ul class="list">${unlinked.map(i => `<li><div class="grow">${storeTag(i.store)} ${esc(i.name)}</div><button class="link" data-act="link-upc" data-id="${i.id}" data-upc="${esc(code)}">This one</button></li>`).join('')}</ul>
-        <div class="row between" style="margin-top:10px"><button class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn secondary" data-act="new-from-code" data-upc="${esc(code)}" data-name="${esc(name)}">It's a new item</button></div>`);
+      openDialog(`<h2>New barcode</h2><p class="muted">${esc(name || code)}. Is it one of these from the order?</p>
+        <ul class="list">${unlinked.map(f => `<li><div class="grow">${storeTag(f.product.store)} ${esc(f.product.name)}</div><button class="link" data-act="link-upc" data-pid="${f.product.id}" data-upc="${esc(code)}">This one</button></li>`).join('')}</ul>
+        <div class="row between" style="margin-top:10px"><button class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn secondary" data-act="new-from-code" data-upc="${esc(code)}" data-name="${esc(name)}">Something else</button></div>`);
       return;
     }
   }
-  editItemDialog(null, { upc: code, name, logPurchase: true });
+  unknownCodeDialog(code, name);
+}
+
+// A barcode the app hasn't seen: a new product of an item you already have, or a new item.
+function unknownCodeDialog(code, name) {
+  const guesses = name ? bestMatches(name, 5) : [];
+  openDialog(`<h2>New barcode</h2><p class="muted">${esc(name || code)}</p>
+    <p class="small">Is it a different size or store of something you already buy?</p>
+    <input type="search" id="attach-search" placeholder="Search your items" autocomplete="off">
+    <ul class="list" id="attach-results">${attachRows(guesses, code, name)}</ul>
+    <div class="row between" style="margin-top:10px"><button class="btn secondary" data-act="close-dlg">Cancel</button>
+      <button class="btn" data-act="new-from-code" data-upc="${esc(code)}" data-name="${esc(name)}">New item</button></div>`);
+  $('#attach-search').addEventListener('input', e => {
+    const q = e.target.value.trim().toLowerCase();
+    $('#attach-results').innerHTML = attachRows(q ? state.items.filter(i => i.name.toLowerCase().includes(q)).slice(0, 8) : guesses, code, name);
+  });
+}
+const attachRows = (items, code, name) => items.map(i => `<li><div class="grow">${[...new Set(i.products.map(p => p.store))].map(storeTag).join(' ')} ${esc(i.name)}</div>
+  <button class="link" data-act="attach-code" data-id="${i.id}" data-upc="${esc(code)}" data-name="${esc(name)}">Add here</button></li>`).join('');
+
+function attachProductDialog(item, code, name) {
+  const p = { id: 'p' + uid(), store: 'walmart', name: name || item.name, upc: code, link: null, packQty: 1, price: null, timesBought: 0, lastBought: null, lastPacks: 1, usualPacks: 1, intervalDays: null };
+  openDialog(`<form method="dialog" id="attach-form"><h2>New product for ${esc(item.name)}</h2>
+    ${productFields(p, 'new', item.unit)}
+    <label class="row small" style="margin:10px 0"><input type="checkbox" name="log" checked> Log as bought today</label>
+    <label class="field">How many packs<input type="number" name="packs" min="1" value="1"></label>
+    <div class="row between"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button class="btn" value="ok">Save</button></div></form>`);
+  $('#attach-form').addEventListener('submit', e => {
+    const fs = e.target.querySelector('fieldset');
+    const v = n => fs.querySelector(`[name=${n}]`).value.trim();
+    p.store = v('store'); p.name = v('pname') || item.name; p.packQty = Number(v('packQty')) || 1; p.packName = v('packName') || null;
+    p.price = v('price') ? Number(v('price')) : null; p.upc = v('upc') || code; p.link = v('link') || null;
+    item.products.push(p);
+    const f = new FormData(e.target);
+    if (f.get('log')) recordPurchase(item, p, Number(f.get('packs')) || 1, p.price, todayStr(), 'scan');
+    save(); render(); toast(`Added to ${item.name}`);
+  });
 }
 
 function finishTripIfDone(trip) {
   if (trip.lines.every(l => l.received)) { trip.status = 'received'; toast('Order fully received'); }
+}
+
+function addLine(pid, packs) {
+  const d = ensureDraft();
+  d.lines[pid] = Math.max(1, Number(packs) || 1);
+  save(); if ($('#dlg').open) closeDialog(); render();
+  const f = findProduct(pid);
+  toast(f ? `Added: ${f.item.name} at ${STORES[f.product.store].short}` : 'Added');
 }
 
 // ---------- events ----------
@@ -518,45 +918,37 @@ document.addEventListener('click', async e => {
   if (nav) return setScreen(nav.dataset.screen);
   const el = e.target.closest('[data-act]');
   if (!el) return;
-  const act = el.dataset.act, id = el.dataset.id;
+  const act = el.dataset.act, id = el.dataset.id, pid = el.dataset.pid;
   const today = todayStr();
 
   switch (act) {
-    case 'suggest': {
-      state.draft = state.draft || { created: new Date().toISOString(), lines: {} };
-      let added = 0;
-      for (const i of state.items) if (dueInfo(i).due && !state.draft.lines[i.id]) { state.draft.lines[i.id] = i.usualQty || 1; added++; }
-      save(); render(); toast(`${added} due items added`);
-      break;
-    }
-    case 'blank': state.draft = { created: new Date().toISOString(), lines: {} }; save(); render(); break;
+    case 'pick': addLine(pid, el.dataset.packs); break;
+    case 'pick-item': pickDialog(itemById(id)); break;
+    case 'skip-item': ensureDraft().skipped[id] = true; save(); render(); break;
+    case 'unskip': if (state.draft) state.draft.skipped = {}; save(); render(); break;
     case 'paste': pasteDialog(); break;
     case 'paste-match': { const t = $('#paste-text').value; if (t.trim()) pasteResultsDialog(t); break; }
     case 'paste-apply': {
-      state.draft = state.draft || { created: new Date().toISOString(), lines: {} };
+      const d = ensureDraft();
       const newStore = $('#paste-store').value;
       let n = 0;
       for (const sel of document.querySelectorAll('#paste-rows select')) {
         if (sel.value === 'skip') continue;
-        let item = sel.value ? itemById(sel.value) : null;
-        if (!item) {
-          item = { id: 'i' + uid(), name: sel.dataset.text, store: newStore, upc: null, price: null, lastBought: null, timesBought: 0, intervalDays: null, usualQty: 1, link: null };
-          state.items.push(item);
+        let f = sel.value ? findProduct(sel.value) : null;
+        if (!f) {
+          const product = { id: 'p' + uid(), store: newStore, name: sel.dataset.text, upc: null, link: null, packQty: 1, price: null, timesBought: 0, lastBought: null, lastPacks: 1, usualPacks: 1, intervalDays: null };
+          const item = { id: 'i' + uid(), name: sel.dataset.text, unit: 'pack', products: [product], rate: null, intervalDays: null };
+          state.items.push(item); f = { item, product };
         }
-        state.draft.lines[item.id] = state.draft.lines[item.id] || item.usualQty || 1; n++;
+        d.lines[f.product.id] = d.lines[f.product.id] || packsFor(f.product, needUnits(f.item)); n++;
       }
       save(); closeDialog(); setScreen('shop'); toast(`${n} items on the list`);
       break;
     }
-    case 'clear-draft': if (confirm('Clear this week\'s list?')) { state.draft = null; save(); render(); } break;
-    case 'add-line':
-      state.draft = state.draft || { created: new Date().toISOString(), lines: {} };
-      state.draft.lines[id] = itemById(id)?.usualQty || 1;
-      save(); if ($('#dlg').open) closeDialog(); render(); toast('Added to list');
-      break;
-    case 'remove-line': delete state.draft.lines[id]; save(); render(); break;
+    case 'clear-draft': if (confirm('Clear the shopping list and skipped items?')) { state.draft = null; save(); render(); } break;
+    case 'remove-line': delete state.draft.lines[pid]; save(); render(); break;
     case 'ready': {
-      const lines = Object.entries(state.draft.lines).filter(([, q]) => q > 0).map(([itemId, qty]) => ({ itemId, qty, received: false }));
+      const lines = Object.entries(state.draft.lines).filter(([, q]) => q > 0).map(([productId, packs]) => ({ productId, packs, received: false }));
       if (!lines.length) return toast('The list is empty');
       const trip = { id: uid(), created: new Date().toISOString(), lines, status: 'ordered' };
       state.trips.push(trip); state.draft = null; save(); render(); readyDialog(trip);
@@ -571,13 +963,13 @@ document.addEventListener('click', async e => {
     case 'receive-all': {
       const trip = state.trips.find(t => t.id === id);
       if (!confirm('Mark every item on this order as received?')) return;
-      for (const l of trip.lines) if (!l.received) { const it = itemById(l.itemId); if (it) recordPurchase(it, l.qty, it.price, today, 'delivery'); l.received = true; }
+      for (const l of trip.lines) if (!l.received) { const f = findProduct(l.productId); if (f) recordPurchase(f.item, f.product, l.packs, f.product.price, today, 'delivery'); l.received = true; }
       trip.status = 'received'; save(); render(); toast('Order logged to History');
       break;
     }
     case 'receive-line': {
-      const trip = openTrip(); const l = trip.lines.find(x => x.itemId === id && !x.received);
-      const it = itemById(id); l.received = true; recordPurchase(it, l.qty, it.price, today, 'delivery');
+      const trip = openTrip(); const l = trip.lines.find(x => x.productId === pid && !x.received);
+      const f = findProduct(pid); l.received = true; recordPurchase(f.item, f.product, l.packs, f.product.price, today, 'delivery');
       finishTripIfDone(trip); save(); render();
       break;
     }
@@ -585,22 +977,32 @@ document.addEventListener('click', async e => {
     case 'start-cam': startCamera(); break;
     case 'stop-cam': stopCamera(); $('#scan-status').textContent = ''; break;
     case 'manual-upc': { const v = $('#manual-upc').value.trim(); if (v) handleCode(v); break; }
-    case 'log-today': { const it = itemById(id); recordPurchase(it, 1, it.price, today, 'scan'); save(); closeDialog(); render(); toast('Logged'); break; }
+    case 'log-today': {
+      const f = findProduct(pid); const packs = Number($('#log-packs')?.value) || 1;
+      recordPurchase(f.item, f.product, packs, f.product.price, today, 'scan'); save(); closeDialog(); render();
+      toast(`Logged ${fmtQty(packs * f.product.packQty, f.item.unit)} of ${f.item.name}`);
+      break;
+    }
     case 'link-upc': {
-      const it = itemById(id); it.upc = el.dataset.upc;
-      const trip = openTrip(); const l = trip.lines.find(x => x.itemId === id && !x.received);
-      l.received = true; recordPurchase(it, l.qty, it.price, today, 'delivery'); finishTripIfDone(trip);
-      save(); closeDialog(); render(); toast(`Barcode saved for ${it.name}`);
+      const f = findProduct(pid); f.product.upc = el.dataset.upc;
+      const trip = openTrip(); const l = trip.lines.find(x => x.productId === pid && !x.received);
+      l.received = true; recordPurchase(f.item, f.product, l.packs, f.product.price, today, 'delivery'); finishTripIfDone(trip);
+      save(); closeDialog(); render(); toast(`Barcode saved for ${f.product.name}`);
       break;
     }
     case 'new-from-code': closeDialog(); editItemDialog(null, { upc: el.dataset.upc, name: el.dataset.name, logPurchase: true }); break;
+    case 'attach-code': attachProductDialog(itemById(id), el.dataset.upc, el.dataset.name); break;
+    case 'combine': combineDialog(itemById(el.dataset.a), itemById(el.dataset.b)); break;
+    case 'combine-pick': combinePickDialog(itemById(id)); break;
+    case 'not-same': state.notSame = [...(state.notSame || []), el.dataset.key]; save(); render(); break;
     case 'filter-store': ui.itemStore = el.dataset.v; render(); break;
     case 'new-item': editItemDialog(null); break;
     case 'edit-item': editItemDialog(itemById(id)); break;
     case 'delete-item':
-      if (confirm('Delete this item?')) {
+      if (confirm('Delete this item and all its products?')) {
+        const it = itemById(id);
         state.items = state.items.filter(i => i.id !== id);
-        if (state.draft) delete state.draft.lines[id];
+        if (state.draft) for (const p of it.products) delete state.draft.lines[p.id];
         save(); closeDialog(); render();
       }
       break;
@@ -626,22 +1028,22 @@ document.addEventListener('input', e => {
     const ql = q.toLowerCase();
     let found = state.items.filter(i => i.name.toLowerCase().includes(ql));
     if (found.length < 3) found = [...new Set([...found, ...bestMatches(q, 5)])];
-    found = found.sort((a, b) => (b.timesBought || 0) - (a.timesBought || 0)).slice(0, 8);
-    box.innerHTML = found.map(i => `<li><div class="grow"><div class="name">${storeTag(i.store)} ${esc(i.name)}</div><div class="meta">${money(i.price)}</div></div><button class="link" data-act="add-line" data-id="${i.id}">Add</button></li>`).join('')
+    found = found.sort((a, b) => timesBought(b) - timesBought(a)).slice(0, 8);
+    box.innerHTML = found.map(i => `<li><div class="grow"><div class="name">${[...new Set(i.products.map(p => p.store))].map(storeTag).join(' ')} ${esc(i.name)}</div></div><button class="link" data-act="pick-item" data-id="${i.id}">Choose</button></li>`).join('')
       + `<li><div class="grow muted">Not here? Add "${esc(q)}" as a new item</div><button class="link" data-act="new-named" data-name="${esc(q)}">New</button></li>`;
   }
 });
 
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act="new-named"]');
-  if (el) editItemDialog(null, { name: el.dataset.name, onSave: it => { state.draft.lines[it.id] = 1; save(); render(); } });
+  if (el) editItemDialog(null, { name: el.dataset.name, onSave: it => { addLine(it.products[0].id, 1); } });
 });
 
 document.addEventListener('change', async e => {
   if (e.target.id === 'item-sort') { ui.itemSort = e.target.value; render(); }
   if (e.target.dataset.act === 'qty') {
     const q = Math.max(0, Number(e.target.value) || 0);
-    if (q === 0) delete state.draft.lines[e.target.dataset.id]; else state.draft.lines[e.target.dataset.id] = q;
+    if (q === 0) delete state.draft.lines[e.target.dataset.pid]; else state.draft.lines[e.target.dataset.pid] = q;
     save(); render();
   }
   if (e.target.classList.contains('import-file') && e.target.files[0]) {
