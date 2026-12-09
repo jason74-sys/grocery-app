@@ -125,3 +125,12 @@ button.option.on { border: 2px solid var(--green); background: var(--green-soft)
 button.step { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--green); background: #fff; color: var(--green); font-size: 1.3rem; cursor: pointer; }
 #pick-qty { width: 64px !important; }
 input.ptype { width: 90px !important; padding: 6px !important; }
+
+/* Item picker: several products, each with its own quantity */
+ul.list.pick-list li.pick-row { display: block; border: 1px solid #ddd; border-radius: 12px; padding: 8px 10px; margin-bottom: 6px; }
+ul.list.pick-list li.pick-row.on { border: 2px solid var(--green); background: var(--green-soft); }
+.pick-check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.pick-check input { width: 22px; height: 22px; margin-top: 2px; flex: none; accent-color: var(--green); }
+.pick-check .grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pick-qty { justify-content: flex-end; margin-top: 6px; gap: 6px; }
+.pick-row:not(.on) .pick-qty { opacity: .45; }

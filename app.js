@@ -569,7 +569,7 @@ const storeSelect = (name, cur) => `<select name="${name}">${STORE_IDS.map(s => 
 function productFields(p, idx, unit) {
   return `<fieldset class="prod" data-idx="${idx}">
     <div class="row between"><span>${storeTag(p.store)} <span class="small">${esc(p.name)}</span></span>
-      ${idx === 'new' ? '' : `<button type="button" class="link small" data-act="drop-product" data-idx="${idx}">Remove</button>`}</div>
+      ${idx === 'new' ? '' : `<span class="row" style="gap:12px;white-space:nowrap;flex:none"><button type="button" class="link small" data-act="split-product" data-idx="${idx}" title="Make this product an item of its own">Move out</button><button type="button" class="link small" data-act="drop-product" data-idx="${idx}">Delete</button></span>`}</div>
     <div class="row">
       <label class="field" style="flex:1">Store${storeSelect('store', p.store)}</label>
       <label class="field" style="flex:1">One pack holds (<span class="unit-word">${esc(unit)}</span>)<input type="number" step="0.01" min="0.01" name="packQty" value="${p.packQty}"></label>
@@ -609,6 +609,16 @@ function editItemDialog(item, opts = {}) {
   const form = $('#item-form', dlg);
   form.querySelector('[name=unit]').addEventListener('change', e => form.querySelectorAll('.unit-word').forEach(s => { s.textContent = e.target.value; }));
   form.addEventListener('click', e => {
+    const sp = e.target.closest('[data-act="split-product"]');
+    if (sp) {
+      e.stopPropagation();
+      if (isNew) return;
+      if (item.products.length <= 1) return toast('This is the only product in this item');
+      const moved = splitProduct(item, item.products[Number(sp.dataset.idx)]);
+      save(); render(); editItemDialog(item);
+      toast(`Moved "${moved.name}" to its own item`);
+      return;
+    }
     const b = e.target.closest('[data-act="drop-product"]');
     if (!b) return;
     e.stopPropagation();
@@ -638,6 +648,26 @@ function editItemDialog(item, opts = {}) {
     save(); render(); toast(isNew ? 'Item added' : 'Saved');
     if (opts.onSave) opts.onSave(item);
   });
+}
+
+// Take one product out of an item and make it an item of its own (undoes part of a combine).
+// Its purchases go with it, and the two items won't be suggested for combining again.
+function splitProduct(item, product) {
+  const own = { id: 'i' + uid(), name: product.name, unit: item.unit, products: [product], rate: null, intervalDays: null };
+  if (item.rate) {
+    const share = product.intervalDays ? (product.usualPacks || 1) * product.packQty / product.intervalDays : 0;
+    item.rate = item.rate - share > 0 ? item.rate - share : null;
+  }
+  if (item.intervalDays && product.intervalDays) {
+    const inv = 1 / item.intervalDays - 1 / product.intervalDays;
+    item.intervalDays = inv > 0 ? Math.round(1 / inv) : null;
+  }
+  item.products = item.products.filter(p => p !== product);
+  for (const h of state.history) if (h.productId === product.id) h.itemId = own.id;
+  state.items.push(own);
+  state.notSame = [...(state.notSame || []), [item.id, own.id].sort().join('|')];
+  _hist = null;
+  return own;
 }
 
 // Merge item b into item a: products move over, usage adds up (they were counted separately).
@@ -694,39 +724,56 @@ function combinePickDialog(a) {
 }
 
 // Tap an item: choose the pack, then how many, then add it to the shopping list.
+// Choose one or more products of an item, each with its own quantity (e.g. three kinds of bread).
 function pickDialog(item) {
   const need = needUnits(item);
   const prods = productsNewestFirst(item);
-  let sel = prods[0];
-  let qty = packsFor(sel, need);
+  const lines = state.draft?.lines || {};
+  const onList = prods.some(p => lines[p.id]);
+  const one = prods.length === 1;
   const dlg = openDialog(`<h2>${esc(item.name)}</h2>
-    <p class="muted">You need about ${esc(fmtQty(need, item.unit))}. Pick one:</p>
-    <div class="options" id="pick-opts">${prods.map(p => `<button type="button" class="option" data-pick="${p.id}">
-      <span class="row between"><span>${storeTag(p.store)} <b>${esc(packLabel(item, p))}</b></span><span>${money(p.price)}</span></span>
-      <span class="opt-name">${esc(p.name)}</span>
-      <span class="opt-meta">${p.lastBought ? 'last bought ' + fmtDate(p.lastBought) : 'not bought yet'}</span>
-    </button>`).join('')}</div>
-    <div class="qty-row">
-      <span>How many</span>
-      <div class="row"><button type="button" class="step" data-step="-1" aria-label="One less">−</button>
-        <input type="number" id="pick-qty" class="qty" min="1" value="${qty}">
-        <button type="button" class="step" data-step="1" aria-label="One more">+</button></div>
-    </div>
+    <p class="muted">You need about ${esc(fmtQty(need, item.unit))}. ${one ? 'How many?' : 'Check each one you want and set how many.'}</p>
+    <ul class="list pick-list" id="pick-opts">${prods.map(p => {
+      const on = one || !!lines[p.id];
+      const q = lines[p.id] || (p === prods[0] ? packsFor(p, need) : 1);
+      return `<li class="pick-row${on ? ' on' : ''}" data-pid="${p.id}">
+        <label class="pick-check"><input type="checkbox" ${on ? 'checked' : ''} aria-label="Get ${esc(p.name)}">
+          <span class="grow"><span class="row between"><span>${storeTag(p.store)} <b>${esc(packLabel(item, p))}</b></span><span>${money(p.price)}</span></span>
+          <span class="opt-name">${esc(p.name)}</span>
+          <span class="opt-meta">${p.lastBought ? 'last bought ' + fmtDate(p.lastBought) : 'not bought yet'}</span></span></label>
+        <div class="row pick-qty"><button type="button" class="step" data-step="-1" aria-label="One less">−</button>
+          <input type="number" class="qty" min="1" value="${q}" aria-label="How many">
+          <button type="button" class="step" data-step="1" aria-label="One more">+</button></div>
+      </li>`;
+    }).join('')}</ul>
     <p class="muted small" id="pick-total"></p>
-    <div class="row between"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button type="button" class="btn" id="pick-add">Add to list</button></div>`);
-  const qtyIn = $('#pick-qty', dlg);
+    <div class="row between"><button type="button" class="btn secondary" data-act="close-dlg">Cancel</button><button type="button" class="btn" id="pick-add">${onList ? 'Update list' : 'Add to list'}</button></div>`);
+  const rows = [...dlg.querySelectorAll('.pick-row')];
+  const chosen = () => rows.filter(r => r.querySelector('input[type=checkbox]').checked).map(r => ({ p: prods.find(x => x.id === r.dataset.pid), qty: Math.max(1, Number(r.querySelector('.qty').value) || 1) }));
   const paint = () => {
-    dlg.querySelectorAll('[data-pick]').forEach(b => b.classList.toggle('on', b.dataset.pick === sel.id));
-    qty = Math.max(1, Number(qtyIn.value) || 1);
-    const amt = item.unit === 'pack' ? '' : ' = ' + fmtQty(qty * sel.packQty, item.unit);
-    $('#pick-total', dlg).textContent = `${qty} × ${packLabel(item, sel)} at ${STORES[sel.store].short}${amt}${sel.price != null ? ' · ' + money(sel.price * qty) : ''}`;
+    rows.forEach(r => r.classList.toggle('on', r.querySelector('input[type=checkbox]').checked));
+    const c = chosen();
+    const units = c.reduce((s, x) => s + x.qty * x.p.packQty, 0);
+    const cost = c.reduce((s, x) => s + (x.p.price || 0) * x.qty, 0);
+    $('#pick-total', dlg).textContent = c.length
+      ? `${c.length} product${c.length === 1 ? '' : 's'}${item.unit === 'pack' ? '' : ' · ' + fmtQty(units, item.unit)}${cost ? ' · about ' + money(cost) : ''}`
+      : (onList ? 'Nothing checked: this item comes off the list.' : 'Nothing checked yet.');
   };
-  dlg.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {
-    sel = prods.find(p => p.id === b.dataset.pick); qtyIn.value = packsFor(sel, need); paint();
-  }));
-  dlg.querySelectorAll('[data-step]').forEach(b => b.addEventListener('click', () => { qtyIn.value = Math.max(1, (Number(qtyIn.value) || 1) + Number(b.dataset.step)); paint(); }));
-  qtyIn.addEventListener('input', paint);
-  $('#pick-add', dlg).addEventListener('click', () => addLine(sel.id, qty));
+  for (const r of rows) {
+    const box = r.querySelector('input[type=checkbox]'), q = r.querySelector('.qty');
+    box.addEventListener('change', paint);
+    q.addEventListener('input', () => { box.checked = true; paint(); });
+    r.querySelectorAll('[data-step]').forEach(b => b.addEventListener('click', () => { q.value = Math.max(1, (Number(q.value) || 1) + Number(b.dataset.step)); box.checked = true; paint(); }));
+  }
+  $('#pick-add', dlg).addEventListener('click', () => {
+    const c = chosen();
+    if (!c.length && !onList) return toast('Check at least one product');
+    const d = ensureDraft();
+    for (const p of prods) delete d.lines[p.id];
+    for (const x of c) d.lines[x.p.id] = x.qty;
+    save(); closeDialog(); render();
+    toast(c.length ? `${item.name}: ${c.length} product${c.length === 1 ? '' : 's'} on the list` : `${item.name} taken off the list`);
+  });
   paint();
 }
 
