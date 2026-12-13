@@ -3,8 +3,10 @@
 A small phone app for planning grocery orders at Walmart, Sam's Club and Aldi (via Instacart).
 
 - **Shopping Day:** recommends what's running out, based on how fast you use each item at any store, and how much you need. Each recommendation shows the product you last bought at each store with how many packs to get; tap one to put it on the shopping list. Tap **Ready** to get text you can hand to Claude to load the store carts. You check out yourself.
+- **I shop about every __ days** (on Shopping Day, default 9): Recommended shows what runs out before your next trip, and Coming up covers the trip after (at least 20 days, for a missed trip).
 - **Regular, occasional or one-off:** only items you buy on a steady rhythm (3+ restocks with steady gaps, or 6+ restocks) are Recommended. Items bought twice, or on and off, go under a collapsed **Might need**. Items bought once are never suggested, and turn regular by themselves once you keep buying them. Pace comes from the last six months.
-  - An item you haven't bought for more than twice its usual gap (and at least 3 weeks past it) drops out until you buy it again.
+  - An item you haven't bought for more than twice its usual gap (and at least 3 weeks past it) drops out until you buy it again. Staples (restocked 6+ times in the last year) move to Might need instead.
+  - Multi-packs ("6 pk", "(2 pack)") count as that many of the item's usual pack.
   - Each **Not this time** stretches that item's expected gap by 15% until you next buy it.
   - Each item has a **Suggest it** setting: Automatically, Always (when it's due) or Never.
 - **My Items:** each item (Eggs) holds its products at each store (Sam's 15-dozen case, Walmart 30-egg flat) with pack size, price and barcode. The app suggests items that look like the same thing at different stores so you can combine them.
