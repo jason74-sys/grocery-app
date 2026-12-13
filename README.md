@@ -9,6 +9,8 @@ A small phone app for planning grocery orders at Walmart, Sam's Club and Aldi (v
   - Multi-packs ("6 pk", "(2 pack)") count as that many of the item's usual pack.
   - Each **Not this time** stretches that item's expected gap by 15% until you next buy it.
   - Each item has a **Suggest it** setting: Automatically, Always (when it's due) or Never.
+- **Restock rhythm:** an item is due once your next trip falls past the shortest typical gap between your purchases of it (the 15th percentile of its recent gaps), or when the stock maths says it runs out. Each trip where it was due and you didn't buy it pushes it back; after 3 such trips it moves to Might need.
+- **How well is it doing? (History):** replays the last 6 months of trips, showing what Shopping Day would have shown the morning of each trip, compared with what you bought. It reports how many regular items Recommended caught, how many with Might need, and how many extras were listed. Logged trips are scored automatically. The dials are in `TUNE` at the top of `app.js`.
 - **My Items:** each item (Eggs) holds its products at each store (Sam's 15-dozen case, Walmart 30-egg flat) with pack size, price and barcode. The app suggests items that look like the same thing at different stores so you can combine them.
 - **Scan:** scan a barcode to check off a delivery or log a purchase. The barcode tells the app which product and how much you bought.
 - **History:** spend by month and by store, plus a backup/restore option.
