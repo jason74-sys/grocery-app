@@ -19,17 +19,26 @@ const STORES = {
 const STORE_IDS = Object.keys(STORES);
 const UNITS = ['pack', 'dozen', 'count', 'lb', 'oz', 'gal', 'roll'];
 const DEFAULT_SHOP_EVERY = 9; // days between shopping trips, until the person sets their own
-const STAPLE_RESTOCKS = 6;   // restocked this often in the last year: a staple, worth a reminder even when paused
+// The rules' dials. The trip replay (History > How well is it doing?) was used to set them.
+const TUNE = {
+  gapPct: 0.15,       // if set: due once the gap reaches this percentile of the item's own past gaps (0-1)
+  restockShare: 0.85, // otherwise: due once this share of the usual gap has passed by your next trip (you restock before running out)
+  useStock: true,
+  missStretch: 0.5,   // each trip where it was due but you didn't buy it pushes it back by this share of the gap
+  missToMaybe: 3,
+  maxSpread: 99,      // regular items whose gaps vary more than this (longer ÷ shorter) go under Might need     // after this many such trips it moves from Recommended to Might need     // also due when the stock maths says it runs out before your next trip
+  stapleRestocks: 6,  // restocked this often in the last year: a staple, worth a reminder even when paused
+  lapseFactor: 2,     // not bought for this many usual gaps: you're not running out, stop suggesting it
+  lapseMinExtra: 21,  // ...and at least this many days past the usual gap
+  steadySpread: 3,    // regular when the longer gaps are at most this many times the shorter ones
+  oftenTimes: 6,      // restocked this many times: regular, even if the gaps vary
+};
 const MIN_COVER_DAYS = 7;    // never recommend less than a week's worth
-const LAPSE_FACTOR = 2;      // not bought for this many usual gaps: you're not running out, stop suggesting it
-const LAPSE_MIN_EXTRA = 21;  // ...and at least this many days past the usual gap
-const STEADY_SPREAD = 3;     // regular when the longer gaps are at most this many times the shorter ones
 // Recommended looks ahead to the next trip; Coming up covers the trip after (a missed trip, up to about 20 days).
 const shopEvery = () => Math.max(3, Math.min(30, Number(state.settings?.shopEvery) || DEFAULT_SHOP_EVERY));
 const dueWindow = () => shopEvery();
 const soonWindow = () => Math.max(20, 2 * shopEvery());
 const RESTOCK_DAYS = 4;      // purchases this close together count as one restock
-const OFTEN_TIMES = 6;       // restocked this many times: regular, even if the gaps vary
 const SKIP_STRETCH = 0.15;   // each "Not this time" since the last purchase slows the item down by this much
 
 let state = null;
@@ -41,7 +50,9 @@ let scanTimer = null;
 // ---------- helpers ----------
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const todayStr = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
+// asOf: when replaying a past trip, the app pretends it's that day and forgets everything bought from then on.
+let asOf = null;
+const todayStr = () => asOf || new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
 const dayNum = s => Math.floor(new Date(s + 'T12:00:00').getTime() / 86400000);
 const daysBetween = (a, b) => dayNum(b) - dayNum(a);
 const money = n => (n == null || isNaN(n)) ? '' : '$' + Number(n).toFixed(2);
@@ -253,29 +264,86 @@ const itemOnList = item => state.draft && item.products.some(p => state.draft.li
 // ---------- usage maths ----------
 // Last purchase of this item at any store: date and how many units it brought home.
 function lastPurchase(item) {
-  let date = null, units = 0, product = null;
-  for (const p of item.products) {
-    if (!p.lastBought) continue;
-    if (!date || p.lastBought > date) { date = p.lastBought; units = (p.lastPacks || 1) * p.packQty; product = p; }
-    else if (p.lastBought === date) units += (p.lastPacks || 1) * p.packQty;
-  }
-  return { date, units, product };
+  const ps = purchases(item);
+  if (!ps.length) return { date: null, units: 0, product: null };
+  const date = ps[ps.length - 1].date;
+  const units = ps.filter(x => x.date === date).reduce((s, x) => s + x.units, 0);
+  return { date, units, product: item.products.find(p => p.id === ps[ps.length - 1].productId) || null };
 }
 
 // Purchases of this item, oldest first: logged ones plus the last purchase per product from the import.
-let _hist = null;
+let _hist = null, _pc = new Map(), _pcKey;
 function purchases(item) {
   if (!_hist) {
-    _hist = new Map();
+    _hist = new Map(); _pc = new Map();
     for (const h of state.history) { if (!_hist.has(h.itemId)) _hist.set(h.itemId, []); _hist.get(h.itemId).push(h); }
   }
+  if (_pcKey !== asOf) { _pc = new Map(); _pcKey = asOf; }
+  if (_pc.has(item.id)) return _pc.get(item.id);
+  const res = purchasesUncached(item);
+  _pc.set(item.id, res);
+  return res;
+}
+function purchasesUncached(item) {
   const out = (_hist.get(item.id) || []).map(h => ({ date: h.date, units: h.units ?? h.packs, productId: h.productId }));
   for (const p of item.products) {
     if (p.lastBought && !(_hist.get(item.id) || []).some(h => h.productId === p.id && h.date === p.lastBought)) {
       out.push({ date: p.lastBought, units: (p.lastPacks || 1) * p.packQty, productId: p.id });
     }
   }
-  return out.sort((a, b) => a.date.localeCompare(b.date));
+  return (asOf ? out.filter(x => x.date < asOf) : out).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// ---------- how well is it doing: replay past trips ----------
+// A trip is everything bought within a few days of its first purchase (two stores in one week are one trip).
+function pastTrips() {
+  const dates = [...new Set(state.history.map(h => h.date))].sort();
+  const trips = [];
+  for (const d of dates) {
+    const t = trips[trips.length - 1];
+    if (t && daysBetween(t.start, d) <= RESTOCK_DAYS) t.end = d; else trips.push({ start: d, end: d });
+  }
+  return trips;
+}
+
+// For each trip: what the app would have shown the morning of the trip, knowing only what was bought before it,
+// against what was actually bought on that trip. Scored on items that were regular at the time.
+function replayTrips({ months = 6, today = todayStr() } = {}) {
+  const saved = asOf;
+  asOf = null;
+  const bought = new Map(); // itemId -> dates
+  for (const it of state.items) bought.set(it.id, new Set(purchases(it).map(x => x.date)));
+  const trips = pastTrips().filter(t => daysBetween(t.start, today) <= months * 30.5 && t.start < today);
+  const out = [];
+  try {
+    for (const t of trips) {
+      asOf = t.start;
+      const got = id => [...bought.get(id)].some(d => d >= t.start && d <= t.end);
+      let regular = 0, caught = 0, caughtMaybe = 0, rec = 0, extras = 0, maybe = 0;
+      for (const it of state.items) {
+        const info = tierInfo(it), tier = info.tier;
+        if (tier !== 'regular' && tier !== 'occasional') continue;
+        const r = dueInfo(it, t.start);
+        const place = placeOf(info, r);
+        const inRec = place === 'rec', inMaybe = place === 'maybe';
+        const b = got(it.id);
+        if (inRec) { rec++; if (!b) extras++; }
+        if (inMaybe) maybe++;
+        if (tier === 'regular' && b) { regular++; if (inRec) caught++; if (inRec || inMaybe) caughtMaybe++; }
+      }
+      out.push({ date: t.start, regular, caught, caughtMaybe, rec, extras, maybe });
+    }
+  } finally { asOf = saved; }
+  const sum = k => out.reduce((s, x) => s + x[k], 0);
+  return {
+    trips: out,
+    caught: sum('regular') ? sum('caught') / sum('regular') : null,
+    caughtMaybe: sum('regular') ? sum('caughtMaybe') / sum('regular') : null,
+    extrasPerTrip: out.length ? sum('extras') / out.length : null,
+    regularPerTrip: out.length ? sum('regular') / out.length : null,
+    recPerTrip: out.length ? sum('rec') / out.length : null,
+    maybePerTrip: out.length ? sum('maybe') / out.length : null,
+  };
 }
 
 // Each product's buying rhythm from the import, added up (they used to be tracked separately).
@@ -389,20 +457,24 @@ function restockDates(item) {
 function tierInfo(item) {
   const dates = restockDates(item);
   // with real dates, count restocks; with only the older import's counts, trust those
-  const n = buyDates(item).length >= 3 ? dates.length : Math.max(dates.length, timesBought(item));
+  const n = buyDates(item).length >= 3 || asOf ? dates.length : Math.max(dates.length, timesBought(item));
   const gaps = dates.slice(1).map((d, k) => daysBetween(dates[k], d)).sort((a, b) => a - b);
-  let tier;
+  let tier, spread = null;
+  if (gaps.length >= 3) {
+    const lo = gaps[Math.floor((gaps.length - 1) / 4)], hi = gaps[Math.ceil((gaps.length - 1) * 3 / 4)];
+    spread = hi / Math.max(1, lo);
+  }
   if (n <= 1) tier = 'oneoff';
   else if (n === 2) tier = 'occasional';
   else if (gaps.length < 2) tier = seedGap(item) ? 'regular' : 'occasional'; // older import: counts but no dates
-  else if (n >= OFTEN_TIMES) tier = 'regular'; // bought this often, it's a staple even if the gaps wander
+  else if (n >= TUNE.oftenTimes) tier = 'regular'; // bought this often, it's a staple even if the gaps wander
   else {
     const lo = gaps[Math.floor((gaps.length - 1) / 4)], hi = gaps[Math.ceil((gaps.length - 1) * 3 / 4)];
-    tier = hi <= STEADY_SPREAD * lo ? 'regular' : 'occasional';
+    tier = hi <= TUNE.steadySpread * lo ? 'regular' : 'occasional';
   }
   if (item.suggest === 'always') tier = 'regular';
   if (item.suggest === 'never') tier = 'never';
-  return { tier, times: n };
+  return { tier, times: n, spread, always: item.suggest === 'always' };
 }
 
 // Not bought for well over the usual gap: whatever the maths says, you aren't running out.
@@ -411,13 +483,13 @@ function isLapsed(item, today = todayStr()) {
   const last = lastPurchase(item).date;
   const gap = usualGap(item);
   if (!last || !gap) return false;
-  return daysBetween(last, today) > Math.max(LAPSE_FACTOR * gap, gap + LAPSE_MIN_EXTRA);
+  return daysBetween(last, today) > Math.max(TUNE.lapseFactor * gap, gap + TUNE.lapseMinExtra);
 }
 
 // "Not this time" since the last purchase: assume it lasts a bit longer than the maths says.
 function skipFactor(item) {
   const s = item.skips, last = lastPurchase(item).date;
-  if (!s || !s.n || (last && s.since < last)) return 1;
+  if (asOf || !s || !s.n || (last && s.since < last)) return 1;
   return 1 + SKIP_STRETCH * s.n;
 }
 
@@ -430,10 +502,49 @@ function noteSkip(item, today = todayStr()) {
 // A staple you've paused: bought often in the last year, but not lately. Shown under Might need, not hidden.
 function isStaple(item, today = todayStr()) {
   const recent = restockDates(item).filter(d => daysBetween(d, today) <= 365);
-  return recent.length >= STAPLE_RESTOCKS;
+  return recent.length >= TUNE.stapleRestocks;
 }
 
 const TIER_WORDS = { regular: 'Regular', occasional: 'Occasional', oneoff: 'One-off', never: 'Never suggested' };
+
+// How long after a purchase you usually buy it again: from the item's own recent gaps when there are enough.
+function restockPoint(item) {
+  const gap = usualGap(item);
+  if (TUNE.gapPct != null) {
+    const ds = restockDates(item).filter(d => daysBetween(d, todayStr()) <= RECENT_DAYS * 2);
+    const gaps = ds.slice(1).map((d, k) => daysBetween(ds[k], d)).sort((a, b) => a - b);
+    if (gaps.length >= 3) return gaps[Math.min(gaps.length - 1, Math.floor(TUNE.gapPct * gaps.length))];
+  }
+  return gap ? TUNE.restockShare * gap : null;
+}
+
+// Shopping trips logged so far (before asOf when replaying).
+let _trips = null, _tripsKey;
+function tripStarts() {
+  if (!_trips || _tripsKey !== _hist) { _trips = pastTrips().map(t => t.start); _tripsKey = _hist; }
+  return asOf ? _trips.filter(d => d < asOf) : _trips;
+}
+
+// Trips you made after an item came due without buying it: it lasts longer than its rhythm says.
+function missedTrips(item, lastDate, point, today) {
+  if (!point || item.suggest === 'always') return 0;
+  let n = 0, due = point;
+  for (const d of tripStarts()) {
+    if (d <= lastDate || d >= today) continue;
+    if (daysBetween(lastDate, d) >= due) { n++; due += TUNE.missStretch * point; }
+  }
+  return n;
+}
+
+// Where an item shows on Shopping Day: Recommended, Might need, or neither.
+function placeOf(info, r) {
+  const tier = info.tier;
+  const steadyEnough = info.spread == null || info.spread <= TUNE.maxSpread || info.always;
+  if (tier === 'regular' && r.due && !(r.missed >= TUNE.missToMaybe) && steadyEnough) return 'rec';
+  if ((tier === 'regular' || tier === 'occasional') && r.due) return 'maybe';
+  if (r.lapsed && r.staple) return 'maybe';
+  return null;
+}
 
 function dueInfo(item, today = todayStr()) {
   const last = lastPurchase(item);
@@ -444,12 +555,20 @@ function dueInfo(item, today = todayStr()) {
     return { due: false, left: 999, lapsed: true, staple, label: `Not bought since ${fmtDate(last.date)}${staple ? ' · you used to get this often' : ''}` };
   }
   const slow = rate / skipFactor(item);
-  const left = Math.round(onHand(item, today, slow) / slow);
+  const stockLeft = Math.round(onHand(item, today, slow) / slow);
+  // your own rhythm: you restock once about restockShare of the usual gap has gone by
+  const point = restockPoint(item);
+  if (!_hist) purchases(item);
+  const missed = missedTrips(item, last.date, point, today);
+  const restockLeft = point ? Math.round(point * (1 + TUNE.missStretch * missed) * skipFactor(item) - daysBetween(last.date, today)) : 999;
+  const left = Math.max(0, TUNE.useStock ? Math.min(stockLeft, restockLeft) : restockLeft);
   let label;
-  if (left <= 0) label = `<span class="due">Probably out</span> · last bought ${fmtDate(last.date)}`;
-  else if (left <= dueWindow()) label = `<span class="due">Runs out in about ${left} day${left === 1 ? '' : 's'}</span>`;
-  else label = `Runs out in about ${left} days`;
-  return { due: left <= dueWindow(), left, label };
+  if (stockLeft <= 0) label = `<span class="due">Probably out</span> · last bought ${fmtDate(last.date)}`;
+  else if (left <= 0) label = `<span class="due">Time to restock</span> · last bought ${fmtDate(last.date)}`;
+  else if (left <= dueWindow()) label = `<span class="due">${left === stockLeft ? 'Runs out' : 'Restock'} in about ${left} day${left === 1 ? '' : 's'}</span>`;
+  else label = `${left === stockLeft ? 'Runs out' : 'Restock'} in about ${left} days`;
+  if (missed >= TUNE.missToMaybe) label += ` · skipped ${missed} trips`;
+  return { due: left <= dueWindow(), left, label, missed };
 }
 
 function recordPurchase(item, product, packs, price, date, source) {
@@ -571,13 +690,13 @@ function renderShop() {
   const skipped = d?.skipped || {};
   const today = todayStr();
   const scored = state.items.filter(i => !itemOnList(i) && !skipped[i.id])
-    .map(i => ({ i, t: tierInfo(i).tier }))
+    .map(i => { const info = tierInfo(i); return { i, info, t: info.tier }; })
     .filter(x => x.t === 'regular' || x.t === 'occasional')
     .map(x => ({ ...x, r: dueInfo(x.i, today) }));
   const byLeft = (a, b) => a.r.left - b.r.left;
-  const due = scored.filter(x => x.t === 'regular' && x.r.due).sort(byLeft);
-  const maybe = [...scored.filter(x => x.t === 'occasional' && x.r.due).sort(byLeft),
-    ...scored.filter(x => x.r.lapsed && x.r.staple).sort((a, b) => a.i.name.localeCompare(b.i.name))];
+  const due = scored.filter(x => placeOf(x.info, x.r) === 'rec').sort(byLeft);
+  const maybe = [...scored.filter(x => placeOf(x.info, x.r) === 'maybe' && x.r.due).sort(byLeft),
+    ...scored.filter(x => placeOf(x.info, x.r) === 'maybe' && !x.r.due).sort((a, b) => a.i.name.localeCompare(b.i.name))];
   const soon = scored.filter(x => x.t === 'regular' && !x.r.due && x.r.left <= soonWindow()).sort(byLeft);
 
   // Shopping list, by store
@@ -764,10 +883,28 @@ function renderHistory() {
     <p class="muted">Your data lives on this phone. Save a backup file to move it to another phone or keep it safe.</p>
     <div class="row wrap"><button class="btn secondary" data-act="export">Save backup</button>
     <label class="btn secondary" style="cursor:pointer">Restore backup<input type="file" class="import-file" accept="application/json,.json" hidden></label></div></div>`;
+  html += `<div class="card"><h2>How well is it doing?</h2>
+    <p class="muted">Replays your trips from the last 6 months: what Shopping Day would have shown the morning of each trip, knowing only what you'd bought before it, against what you actually bought. Only regular items count. New trips are scored as you log them.</p>
+    <div id="score-out">${ui.score ? scoreHtml(ui.score) : ''}</div>
+    <button class="btn secondary" data-act="score">${ui.score ? 'Check again' : 'Check'}</button></div>`;
   html += `<div class="card"><h2>Order history</h2>
     <p class="muted">Load an order history file from Walmart, Sam's Club or Aldi. It adds purchases you don't have yet and keeps everything else on this phone.</p>
     <label class="btn secondary" style="cursor:pointer">Load order history<input type="file" class="import-file" accept="application/json,.json" hidden></label></div>`;
   return html;
+}
+
+const pct = x => x == null ? '–' : Math.round(x * 100) + '%';
+function scoreHtml(sc) {
+  if (!sc.trips.length) return `<p class="muted">No trips to score yet.</p>`;
+  const rows = sc.trips.slice(-8).reverse().map(t => `<li><div class="grow"><div class="name">${fmtDate(t.date)}</div>
+    <div class="meta">Caught ${t.caught} of ${t.regular} regular items${t.caughtMaybe > t.caught ? ` (${t.caughtMaybe} with Might need)` : ''} · ${t.extras} of ${t.rec} recommended not bought</div></div></li>`).join('');
+  return `<div class="stat-row">
+      <div class="stat"><span class="muted">Caught in Recommended</span><b>${pct(sc.caught)}</b></div>
+      <div class="stat"><span class="muted">With Might need</span><b>${pct(sc.caughtMaybe)}</b></div>
+      <div class="stat"><span class="muted">Extras a trip</span><b>${Math.round(sc.extrasPerTrip)}</b></div>
+    </div>
+    <p class="muted small">${sc.trips.length} trips. About ${Math.round(sc.regularPerTrip)} regular items bought a trip; Recommended listed about ${Math.round(sc.recPerTrip)}.</p>
+    <ul class="list">${rows}</ul>`;
 }
 
 // ---------- dialogs ----------
@@ -1241,6 +1378,11 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'go-scan': setScreen('scan'); break;
+    case 'score': {
+      el.textContent = 'Checking…'; el.disabled = true;
+      setTimeout(() => { ui.score = replayTrips({ months: 6 }); render(); }, 30);
+      break;
+    }
     case 'start-cam': startCamera(); break;
     case 'stop-cam': stopCamera(); $('#scan-status').textContent = ''; break;
     case 'manual-upc': { const v = $('#manual-upc').value.trim(); if (v) handleCode(v); break; }
