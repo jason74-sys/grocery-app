@@ -18,12 +18,16 @@ const STORES = {
 };
 const STORE_IDS = Object.keys(STORES);
 const UNITS = ['pack', 'dozen', 'count', 'lb', 'oz', 'gal', 'roll'];
-const DUE_WINDOW_DAYS = 7;   // recommend items that run out within this many days
-const SOON_DAYS = 14;        // "coming up" list
+const DEFAULT_SHOP_EVERY = 9; // days between shopping trips, until the person sets their own
+const STAPLE_RESTOCKS = 6;   // restocked this often in the last year: a staple, worth a reminder even when paused
 const MIN_COVER_DAYS = 7;    // never recommend less than a week's worth
 const LAPSE_FACTOR = 2;      // not bought for this many usual gaps: you're not running out, stop suggesting it
 const LAPSE_MIN_EXTRA = 21;  // ...and at least this many days past the usual gap
 const STEADY_SPREAD = 3;     // regular when the longer gaps are at most this many times the shorter ones
+// Recommended looks ahead to the next trip; Coming up covers the trip after (a missed trip, up to about 20 days).
+const shopEvery = () => Math.max(3, Math.min(30, Number(state.settings?.shopEvery) || DEFAULT_SHOP_EVERY));
+const dueWindow = () => shopEvery();
+const soonWindow = () => Math.max(20, 2 * shopEvery());
 const RESTOCK_DAYS = 4;      // purchases this close together count as one restock
 const OFTEN_TIMES = 6;       // restocked this many times: regular, even if the gaps vary
 const SKIP_STRETCH = 0.15;   // each "Not this time" since the last purchase slows the item down by this much
@@ -130,7 +134,11 @@ function migrateV1(old) {
 
 async function load() {
   const raw = localStorage.getItem(STORE_KEY);
-  if (raw) { state = JSON.parse(raw); return; }
+  if (raw) {
+    state = JSON.parse(raw);
+    if (!state.packsGuessed) { guessPackSizes(); save(); }
+    return;
+  }
   const old = localStorage.getItem(OLD_STORE_KEY);
   state = old ? migrateV1(JSON.parse(old)) : emptyState();
   if (old) save();
@@ -141,6 +149,36 @@ function importData(data) {
   if (!Array.isArray(data.items)) throw new Error('bad file');
   if (data.version === 2) return data;
   return migrateV1({ items: data.items, history: data.history || [], pastOrders: data.pastOrders || [], draft: data.draft, trips: data.trips || [] });
+}
+
+// Multi-packs: "6 pk", "(2 pack)" in a product name (the store's full name when known). Within an item counted in packs,
+// a product whose count differs from the item's usual one holds that many times as much
+// (a 6-pack of coconut milk is 6 cans when the item's other products are single cans).
+function packCount(name) {
+  const n = String(name).toLowerCase();
+  const m = n.match(/\((\d+)\s*-?\s*pack\)/) || n.match(/\b(\d+)\s*-?\s*(?:pk|pack)\b(?! of)/);
+  return m ? Number(m[1]) : 1;
+}
+
+function guessPackSizes() {
+  const changed = [];
+  for (const it of state.items) {
+    if (it.unit !== 'pack' || it.products.length < 2) continue;
+    const counts = it.products.map(p => packCount(p.storeName || p.name));
+    const tally = {};
+    for (const c of counts) tally[c] = (tally[c] || 0) + 1;
+    const usual = Number(Object.entries(tally).sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]);
+    it.products.forEach((p, k) => {
+      const ratio = counts[k] / usual;
+      if (p.packQty !== 1 || p.packAuto || ratio < 2 || ratio > 12) return;
+      p.packQty = Math.round(ratio * 100) / 100; p.packAuto = true;
+      for (const h of state.history) if (h.productId === p.id) h.units = h.packs * p.packQty;
+      changed.push(`${it.name}: ${p.name} = ${p.packQty}`);
+    });
+  }
+  state.packsGuessed = 1;
+  _hist = null;
+  return changed;
 }
 
 // Adds store order history to what's on the phone, without replacing anything.
@@ -156,13 +194,14 @@ function mergeOrderHistory(data) {
   for (const fi of data.items || []) {
     let item = state.items.find(i => i.name.toLowerCase() === fi.name.toLowerCase());
     for (const fp of fi.products || []) {
-      if (index.has(key(fp.store, fp.name))) continue;
+      const known = index.get(key(fp.store, fp.name));
+      if (known) { if (fp.storeName && !known.product.storeName) known.product.storeName = fp.storeName; continue; }
       if (!item) {
         item = { id: 'i' + uid(), name: fi.name, unit: UNITS.includes(fi.unit) ? fi.unit : 'pack', products: [], rate: null, intervalDays: null };
         state.items.push(item); newItems++;
       }
       const p = { id: 'p' + uid(), store: fp.store, name: fp.name, upc: fp.upc || null, link: null, packQty: Number(fp.packQty) || 1, packName: null,
-        price: fp.price ?? null, timesBought: 0, lastBought: null, lastPacks: 1, usualPacks: 1, intervalDays: null };
+        price: fp.price ?? null, timesBought: 0, lastBought: null, lastPacks: 1, usualPacks: 1, intervalDays: null, storeName: fp.storeName || null };
       item.products.push(p); index.set(key(p.store, p.name), { item, product: p }); newProducts++;
     }
   }
@@ -192,6 +231,7 @@ function mergeOrderHistory(data) {
   for (const h of state.history) if (h.productId) counts.set(h.productId, (counts.get(h.productId) || new Set()).add(h.date));
   for (const it of state.items) for (const p of it.products) p.timesBought = Math.max(p.timesBought || 0, counts.get(p.id)?.size || 0);
   _hist = null;
+  guessPackSizes();
   return { added, newItems, newProducts };
 }
 
@@ -387,20 +427,29 @@ function noteSkip(item, today = todayStr()) {
   item.skips = { n: cur + 1, since: today };
 }
 
+// A staple you've paused: bought often in the last year, but not lately. Shown under Might need, not hidden.
+function isStaple(item, today = todayStr()) {
+  const recent = restockDates(item).filter(d => daysBetween(d, today) <= 365);
+  return recent.length >= STAPLE_RESTOCKS;
+}
+
 const TIER_WORDS = { regular: 'Regular', occasional: 'Occasional', oneoff: 'One-off', never: 'Never suggested' };
 
 function dueInfo(item, today = todayStr()) {
   const last = lastPurchase(item);
   const rate = usageRate(item);
   if (!last.date || !rate) return { due: false, left: 999, label: 'Bought now and then' };
-  if (isLapsed(item, today)) return { due: false, left: 999, lapsed: true, label: `Not bought since ${fmtDate(last.date)}` };
+  if (isLapsed(item, today)) {
+    const staple = isStaple(item, today);
+    return { due: false, left: 999, lapsed: true, staple, label: `Not bought since ${fmtDate(last.date)}${staple ? ' · you used to get this often' : ''}` };
+  }
   const slow = rate / skipFactor(item);
   const left = Math.round(onHand(item, today, slow) / slow);
   let label;
   if (left <= 0) label = `<span class="due">Probably out</span> · last bought ${fmtDate(last.date)}`;
-  else if (left <= DUE_WINDOW_DAYS) label = `<span class="due">Runs out in about ${left} day${left === 1 ? '' : 's'}</span>`;
+  else if (left <= dueWindow()) label = `<span class="due">Runs out in about ${left} day${left === 1 ? '' : 's'}</span>`;
   else label = `Runs out in about ${left} days`;
-  return { due: left <= DUE_WINDOW_DAYS, left, label };
+  return { due: left <= dueWindow(), left, label };
 }
 
 function recordPurchase(item, product, packs, price, date, source) {
@@ -527,8 +576,9 @@ function renderShop() {
     .map(x => ({ ...x, r: dueInfo(x.i, today) }));
   const byLeft = (a, b) => a.r.left - b.r.left;
   const due = scored.filter(x => x.t === 'regular' && x.r.due).sort(byLeft);
-  const maybe = scored.filter(x => x.t === 'occasional' && x.r.due).sort(byLeft);
-  const soon = scored.filter(x => x.t === 'regular' && !x.r.due && x.r.left <= SOON_DAYS).sort(byLeft);
+  const maybe = [...scored.filter(x => x.t === 'occasional' && x.r.due).sort(byLeft),
+    ...scored.filter(x => x.r.lapsed && x.r.staple).sort((a, b) => a.i.name.localeCompare(b.i.name))];
+  const soon = scored.filter(x => x.t === 'regular' && !x.r.due && x.r.left <= soonWindow()).sort(byLeft);
 
   // Shopping list, by store
   const lines = Object.entries(d?.lines || {}).map(([pid, packs]) => ({ ...findProduct(pid), packs })).filter(l => l.product);
@@ -561,18 +611,20 @@ function renderShop() {
     <p class="muted small">Saves the list and gives you text to hand to Claude to load the carts. You still check out yourself.</p>`;
   html += `</div>`;
 
-  html += `<div class="card"><h2>Recommended (${due.length})</h2>`;
-  if (!due.length) html += `<p class="muted">Nothing looks like it's running out this week.</p>`;
+  html += `<div class="card"><h2>Recommended (${due.length})</h2>
+    <label class="row small muted" style="gap:6px;margin:-4px 0 6px">I shop about every
+      <input type="number" class="qty" id="shop-every" min="3" max="30" value="${shopEvery()}" aria-label="Days between shopping trips"> days</label>`;
+  if (!due.length) html += `<p class="muted">Nothing looks like it's running out before your next trip.</p>`;
   else html += `<p class="muted small">Based on how fast you use each item, whatever store it came from. Tap an item to choose the pack and how many.</p><ul class="list">${due.map(x => recCard(x.i, x.r)).join('')}</ul>`;
   html += `</div>`;
 
   if (maybe.length) {
     html += `<details class="card"><summary><b>Might need (${maybe.length})</b></summary>
-      <p class="muted small">Things you buy now and then. They may be due, but you don't buy them on a steady rhythm.</p>
+      <p class="muted small">Things you buy now and then, and staples you haven't bought in a while.</p>
       <ul class="list">${maybe.map(x => recCard(x.i, x.r)).join('')}</ul></details>`;
   }
   if (soon.length) {
-    html += `<details class="card"><summary><b>Coming up in the next two weeks (${soon.length})</b></summary><ul class="list">${soon.slice(0, 20).map(x => recCard(x.i, x.r)).join('')}</ul></details>`;
+    html += `<details class="card"><summary><b>Coming up after your next trip (${soon.length})</b></summary><ul class="list">${soon.slice(0, 40).map(x => recCard(x.i, x.r)).join('')}</ul></details>`;
   }
   const skippedItems = Object.keys(skipped).map(itemById).filter(Boolean);
   if (skippedItems.length) html += `<p class="muted small" style="text-align:center">${skippedItems.length} skipped this time · <button class="link small" data-act="unskip">Show again</button></p>`;
@@ -1256,6 +1308,11 @@ document.addEventListener('click', e => {
 
 document.addEventListener('change', async e => {
   if (e.target.id === 'item-sort') { ui.itemSort = e.target.value; render(); }
+  if (e.target.id === 'shop-every') {
+    const v = Math.round(Number(e.target.value));
+    if (v >= 3 && v <= 30) { state.settings = { ...(state.settings || {}), shopEvery: v }; save(); }
+    render();
+  }
   if (e.target.dataset.act === 'qty') {
     const q = Math.max(0, Number(e.target.value) || 0);
     if (q === 0) delete state.draft.lines[e.target.dataset.pid]; else state.draft.lines[e.target.dataset.pid] = q;
